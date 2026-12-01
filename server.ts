@@ -1403,8 +1403,13 @@ async function syncLeadWithAsaas(leadId: string, leadDataOverride?: any, customK
     // Se NÃO há mensalidade paga no ciclo atual, adiciona a cobrança pendente real do ciclo atual (se existir no Asaas)
     // Se a mensalidade do ciclo atual já estiver PAGA, não adiciona meses futuros como pendência
     if (pendingMonthlies.length > 0) {
+      const monthRefToIndex = (ref?: string) => {
+        if (!ref || !ref.includes("/")) return 0;
+        const [mm, yyyy] = ref.split("/");
+        return (parseInt(yyyy, 10) || 0) * 12 + (parseInt(mm, 10) || 0);
+      };
       for (const mp of pendingMonthlies) {
-        const isFutureMonth = mp.monthReference && mp.monthReference > currentMonthYear;
+        const isFutureMonth = mp.monthReference && monthRefToIndex(mp.monthReference) > monthRefToIndex(currentMonthYear);
         // Se a fatura é de um mês futuro e o cliente já está em dia, não polui como pendência
         if (isFutureMonth && monthlyPaid) {
           continue;

@@ -2,13 +2,14 @@ import React from "react";
 import { Lead } from "../types";
 import { Users, UserCheck, DollarSign, Award, TrendingUp, Percent, ArrowUpRight } from "lucide-react";
 import { calcEgnCommissionSingle } from "../lib/masks";
+import { normalizeClientPayments } from "../lib/financeHelpers";
 
 interface DashboardKPIsProps {
   leads: Lead[];
 }
 
 export default function DashboardKPIs({ leads }: DashboardKPIsProps) {
-  // Apenas clientes ativos (isActive !== false) entram nas métricas e cálculos financeiros
+  // Apenas clientes ativos (isActive !== false) entram nas contagens de base ativa e MRR projetado
   const activeLeads = leads.filter(l => l.isActive !== false);
   const totalLeadsCount = activeLeads.length;
   const clientsCount = activeLeads.filter(l => l.status === "client").length;
@@ -22,7 +23,9 @@ export default function DashboardKPIs({ leads }: DashboardKPIsProps) {
   const isDateInCurrentBatchPeriod = (dateStr?: string): boolean => {
     if (!dateStr) return true;
     const cleanDate = dateStr.split("T")[0];
-    const d = new Date(cleanDate);
+    const parts = cleanDate.split("-");
+    if (parts.length !== 3) return true;
+    const d = new Date(parseInt(parts[0], 10), parseInt(parts[1], 10) - 1, parseInt(parts[2], 10));
     if (isNaN(d.getTime())) return true;
 
     const now = new Date();
@@ -64,11 +67,12 @@ export default function DashboardKPIs({ leads }: DashboardKPIsProps) {
   let totalCollected = 0; // Total EFETIVAMENTE recebido via Asaas (Setup + Mensalidades)
   let currentPeriodCollected = 0; // Recebido no Asaas no ciclo atual (até o dia 24)
   let expectedMRR = 0; // MRR Estimado (Recorrente mensal dos contratos ativos)
-  let egnCommissionCurrentPeriod = 0; // 10% sobre o recebido no ciclo
-  let egnCommissionEstimated = 0; // 10% estimado sobre MRR ativo
-  let egnCommissionPending = 0; // 10% pendente de repasse para EGN (saldo aberto)
-  let egnCommissionPaid = 0; // 10% já repassado à EGN
+  let egnCommissionCurrentPeriod = 0; // 10% líq. sobre o recebido no ciclo
+  let egnCommissionEstimated = 0; // 10% líq. estimado sobre MRR ativo
+  let egnCommissionPending = 0; // 10% líq. pendente de repasse para EGN (saldo aberto)
+  let egnCommissionPaid = 0; // 10% líq. já repassado à EGN
 
+  // Base contratada / MRR apenas para clientes ativos
   activeLeads.forEach(l => {
     if (l.status === "client") {
       const mFee = l.monthlyFee || 0;
@@ -78,68 +82,42 @@ export default function DashboardKPIs({ leads }: DashboardKPIsProps) {
       if (mFee > 0) {
         egnCommissionEstimated += calcEgnCommissionSingle(mFee);
       }
-      
-      const clientPayments: { type?: string; amount: number; status: string; paidDate?: string; dueDate?: string; commissionPaidToEgn?: boolean }[] = [];
-      const instCount = Number(l.setupInstallments || (sFee > 0 ? 3 : 1));
-      const instVal = instCount > 0 ? Math.round((sFee / instCount) * 100) / 100 : sFee;
-
-      if (l.payments && l.payments.length > 0) {
-        const validPayments = l.payments.filter(p => {
-          const pDate = p.paidDate || p.dueDate || "";
-          const isOld = pDate.startsWith("2023") || pDate.startsWith("2022") || pDate.startsWith("2021");
-          if (isOld) return false;
-          return Number(p.amount || 0) > 0;
-        });
-        clientPayments.push(...validPayments);
-      } else {
-        const isSetupPaid = l.setupPaymentStatus === "paid" || l.configurationFeePaid === true;
-        const isMonthlyPaid = l.monthlyPaymentStatus === "paid";
-        if (sFee > 0) {
-          clientPayments.push({
-            type: "configuration",
-            amount: sFee,
-            status: isSetupPaid ? "paid" : "pending",
-            dueDate: l.createdAt ? l.createdAt.split("T")[0] : new Date().toISOString().split("T")[0],
-            paidDate: isSetupPaid ? (l.updatedAt ? l.updatedAt.split("T")[0] : undefined) : undefined
-          });
-        }
-        if (mFee > 0) {
-          clientPayments.push({
-            type: "monthly",
-            amount: mFee,
-            status: isMonthlyPaid ? "paid" : "pending",
-            dueDate: new Date().toISOString().split("T")[0],
-            paidDate: isMonthlyPaid ? (l.updatedAt ? l.updatedAt.split("T")[0] : undefined) : undefined
-          });
-        }
-      }
-
-      clientPayments.forEach(p => {
-        if (p.status === "paid") {
-          totalCollected += p.amount;
-          if (p.type === "configuration") {
-            totalSetupCollected += p.amount;
-          } else {
-            totalMonthlyCollected += p.amount;
-          }
-          const comm = (p as any).egnCommissionAmount !== undefined && (p as any).egnCommissionAmount !== null
-            ? Number((p as any).egnCommissionAmount)
-            : calcEgnCommissionSingle(p.amount);
-          if (p.commissionPaidToEgn === true) {
-            egnCommissionPaid += comm;
-          } else {
-            egnCommissionPending += comm;
-          }
-          const payDate = p.paidDate || p.dueDate;
-          if (isDateInCurrentBatchPeriod(payDate)) {
-            currentPeriodCollected += p.amount;
-            egnCommissionCurrentPeriod += comm;
-          }
-        }
-      });
     }
   });
 
+  // Recebimentos efetivados e comissões usam TODOS os leads (incluindo histórico pago de clientes inativados)
+  // usando exatamente a mesma normalização do ClientFinanceTab para garantir 100% de consistência matemática
+  leads.forEach(l => {
+    const { setupList, monthlyList } = normalizeClientPayments(l);
+    const combined = [...setupList, ...monthlyList];
+
+    combined.forEach(p => {
+      if (p.status === "paid" && Number(p.amount || 0) > 0) {
+        const amt = Number(p.amount || 0);
+        totalCollected += amt;
+        if (p.type === "configuration") {
+          totalSetupCollected += amt;
+        } else {
+          totalMonthlyCollected += amt;
+        }
+        const comm = calcEgnCommissionSingle(amt);
+        if (p.commissionPaidToEgn === true) {
+          egnCommissionPaid += comm;
+        } else {
+          egnCommissionPending += comm;
+        }
+        const payDate = p.paidDate || p.dueDate;
+        if (isDateInCurrentBatchPeriod(payDate)) {
+          currentPeriodCollected += amt;
+          egnCommissionCurrentPeriod += comm;
+        }
+      }
+    });
+  });
+
+  totalSetupCollected = Math.round(totalSetupCollected * 100) / 100;
+  totalMonthlyCollected = Math.round(totalMonthlyCollected * 100) / 100;
+  totalCollected = Math.round(totalCollected * 100) / 100;
   egnCommissionCurrentPeriod = Math.round(egnCommissionCurrentPeriod * 100) / 100;
   egnCommissionEstimated = Math.round(egnCommissionEstimated * 100) / 100;
   egnCommissionPending = Math.round(egnCommissionPending * 100) / 100;

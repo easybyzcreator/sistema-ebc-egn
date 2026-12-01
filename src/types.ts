@@ -36,19 +36,26 @@ export interface Payment {
 export interface EgnRepasseBatch {
   id: string;
   date: string;
+  cycleStart?: string;
+  cycleEnd?: string;
   totalAmount: number;
   grossCollectedAmount?: number;
-  proofUrl?: string;
-  proofName?: string;
-  notes?: string;
+  asaasFeesAmount?: number;
+  netCollectedAmount?: number;
+  itemCount?: number;
+  proofUrl?: string | null;
+  proofName?: string | null;
+  notes?: string | null;
   items: {
     clientLeadId: string;
     clientName: string;
-    company: string;
+    company?: string;
     paymentId: string;
-    paymentType: "configuration" | "monthly";
-    paymentAmount: number;
-    commissionAmount: number;
+    paymentType?: "configuration" | "monthly";
+    paymentAmount?: number;
+    amount?: number;
+    commissionAmount?: number;
+    comm?: number;
     paidDate?: string;
     monthReference?: string;
     installmentNumber?: number;

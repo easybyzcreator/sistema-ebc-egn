@@ -873,8 +873,8 @@ export default function LeadModal({ lead, onClose, isReadOnly, initialTab }: Lea
                             <span className="text-[11px] text-slate-600 block font-bold">
                               Total 1º Ano (12x): <span className="text-[#424733]">R$ {(val * 12).toLocaleString("pt-BR", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</span>
                             </span>
-                            <span className="text-xs text-slate-500 block font-bold">
-                              EGN 10% (1ª a 12ª): <span className="text-[#859159]">12x R$ {comm.toFixed(2)}</span>
+                            <span className="text-xs text-slate-500 block font-bold" title="10% calculado após abater taxas Asaas (R$ 1,99 PIX/boleto + R$ 0,99 envio por parcela)">
+                              EGN 10% (Líq. taxas • 1ª a 12ª): <span className="text-[#859159]">12x R$ {comm.toFixed(2)}</span>
                             </span>
                           </div>
                         );
@@ -895,8 +895,8 @@ export default function LeadModal({ lead, onClose, isReadOnly, initialTab }: Lea
                       {(() => {
                         const comm = calcEgnCommissionSingle(parseCurrency(monthlyFeeInput));
                         return (
-                          <span className="text-xs text-slate-500 block font-bold">
-                            EGN 10% (13ª+): <span className="text-[#859159]">R$ {comm.toFixed(2)}/mês</span>
+                          <span className="text-xs text-slate-500 block font-bold" title="10% calculado após abater taxas Asaas (R$ 1,99 PIX/boleto + R$ 0,99 envio)">
+                            EGN 10% (Líq. taxas • 13ª+): <span className="text-[#859159]">R$ {comm.toFixed(2)}/mês</span>
                           </span>
                         );
                       })()}

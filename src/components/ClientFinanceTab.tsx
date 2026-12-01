@@ -1,10 +1,17 @@
 import React, { useState, useEffect, useMemo } from "react";
-import { doc, updateDoc, setDoc } from "firebase/firestore";
+import { doc, updateDoc, setDoc, collection, onSnapshot } from "firebase/firestore";
 import { db } from "../firebase";
-import { Lead, Payment, HistoryItem } from "../types";
+import { Lead, Payment, HistoryItem, EgnRepasseBatch } from "../types";
 import DatePickerBR from "./DatePickerBR";
 import DashboardKPIs from "./DashboardKPIs";
-import { calcEgnCommissionSingle } from "../lib/masks";
+import {
+  ASAAS_TOTAL_TRANSACTION_FEE,
+  calcEgnCommissionSingle,
+  calcNetAmountAfterAsaasFee,
+  getDynamicCyclePresets,
+  getLastClosedCycle
+} from "../lib/masks";
+import { normalizeClientPayments, compressProofFile } from "../lib/financeHelpers";
 import { 
   Landmark, 
   Check, 
@@ -112,7 +119,9 @@ export default function ClientFinanceTab({ leads, isReadOnly }: ClientFinanceTab
   // Repasse state
   const [showMonthlyReport, setShowMonthlyReport] = useState(false);
   const [reportMonth, setReportMonth] = useState(new Date().toISOString().substring(0, 7));
-  const [repasseFilterTab, setRepasseFilterTab] = useState<"pendentes" | "historico">("pendentes");
+  const [repasseFilterTab, setRepasseFilterTab] = useState<"pendentes" | "comprovantes" | "historico">("pendentes");
+  const [repasseBatches, setRepasseBatches] = useState<EgnRepasseBatch[]>([]);
+  const [expandedBatchIds, setExpandedBatchIds] = useState<Record<string, boolean>>({});
   
   // Search and Filter states
   const [searchQuery, setSearchQuery] = useState("");
@@ -126,6 +135,14 @@ export default function ClientFinanceTab({ leads, isReadOnly }: ClientFinanceTab
     const month = String(now.getMonth() + 1).padStart(2, "0");
     return `${year}-${month}-25`;
   };
+
+  const defaultClosedCycle = useMemo(() => getLastClosedCycle(), []);
+  const dynamicCyclePresets = useMemo(() => getDynamicCyclePresets(), []);
+
+  const [batchCutoffMode, setBatchCutoffMode] = useState<"cycle" | "all">("cycle");
+  const [batchCycleStart, setBatchCycleStart] = useState<string>(defaultClosedCycle.start);
+  const [batchCycleEnd, setBatchCycleEnd] = useState<string>(defaultClosedCycle.end);
+  const [batchExcludedKeys, setBatchExcludedKeys] = useState<Record<string, boolean>>({});
 
   const [repasseDate, setRepasseDate] = useState<string>(getSuggested25thDate());
   const [repasseNotes, setRepasseNotes] = useState<string>("");
@@ -142,9 +159,12 @@ export default function ClientFinanceTab({ leads, isReadOnly }: ClientFinanceTab
     amount?: number;
   } | null>(null);
 
-  // Modal para Anexar / Atualizar Comprovante de Repasse (Ciclo ou Itens Selecionados)
+  // Modal para Anexar / Atualizar Comprovante de Repasse (Ciclo, Lote ou Itens Selecionados)
   const [attachProofModal, setAttachProofModal] = useState<{
     isOpen: boolean;
+    batchId?: string;
+    cycleStart?: string;
+    cycleEnd?: string;
     title: string;
     description: string;
     totalAmount: number;
@@ -152,9 +172,38 @@ export default function ClientFinanceTab({ leads, isReadOnly }: ClientFinanceTab
     notes: string;
     proofUrl: string | null;
     proofName: string | null;
-    targetItems: Array<{ clientLeadId: string; paymentId: string; clientName: string; amount: number; comm: number }>;
+    targetItems: Array<{ clientLeadId: string; paymentId: string; clientName: string; amount: number; comm: number; paidDate?: string; paymentType?: "configuration" | "monthly"; monthReference?: string; installmentNumber?: number }>;
   } | null>(null);
   const [savingAttachProof, setSavingAttachProof] = useState(false);
+
+  // Escuta em tempo real todos os lotes e comprovantes salvos em egn_repasses
+  useEffect(() => {
+    const colRef = collection(db, "egn_repasses");
+    const unsubscribe = onSnapshot(
+      colRef,
+      (snapshot) => {
+        const list: EgnRepasseBatch[] = [];
+        snapshot.forEach((docSnap) => {
+          const data = docSnap.data() as any;
+          list.push({
+            ...data,
+            id: data.id || docSnap.id,
+            items: Array.isArray(data.items) ? data.items : []
+          });
+        });
+        list.sort((a, b) => {
+          const dateDiff = String(b.date || "").localeCompare(String(a.date || ""));
+          if (dateDiff !== 0) return dateDiff;
+          return String(b.createdAt || "").localeCompare(String(a.createdAt || ""));
+        });
+        setRepasseBatches(list);
+      },
+      (err) => {
+        console.warn("Aviso ao escutar egn_repasses:", err);
+      }
+    );
+    return () => unsubscribe();
+  }, []);
 
   const [syncingStatus, setSyncingStatus] = useState(false);
   const [actionLoading, setActionLoading] = useState<{ type: string; id: string | number } | null>(null);
@@ -895,313 +944,108 @@ export default function ClientFinanceTab({ leads, isReadOnly }: ClientFinanceTab
     }
   };
 
-  const handleProofFileUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
+  const handleProofFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
-    if (file.size > 4 * 1024 * 1024) {
-      alert("O arquivo selecionado excede o limite de 4MB.");
+    if (file.size > 10 * 1024 * 1024) {
+      alert("O arquivo selecionado excede o limite de 10MB.");
       return;
     }
-    const reader = new FileReader();
-    reader.onloadend = () => {
-      setRepasseProofFile(reader.result as string);
-      setRepasseProofFileName(file.name);
-    };
-    reader.readAsDataURL(file);
+    try {
+      const compressed = await compressProofFile(file);
+      setRepasseProofFile(compressed.url);
+      setRepasseProofFileName(compressed.name);
+    } catch (err: any) {
+      alert(err?.message || "Erro ao processar o arquivo do comprovante.");
+    }
   };
 
-  const normalizeClientPayments = (client: Lead) => {
-    const setupFee = Number(client.configurationFee || 0);
-    const monthlyFee = Number(client.monthlyFee || 0);
-    const totalSetupInst = Number(client.setupInstallments || client.contractConfig?.setupInstallments || (setupFee > 0 ? 3 : 1));
-    const expectedSetupInstAmount = totalSetupInst > 0 ? Math.round((setupFee / totalSetupInst) * 100) / 100 : setupFee;
-
-    const rawList: Payment[] = (client.payments || []).filter(p => {
-      const pDate = p.paidDate || p.dueDate || "";
-      const isOld = pDate.startsWith("2023") || pDate.startsWith("2022") || pDate.startsWith("2021");
-      if (isOld) return false;
-      return true;
+  // Mapa rápido de comprovantes salvos por batchId na coleção egn_repasses
+  const batchProofMap = useMemo(() => {
+    const map = new Map<string, EgnRepasseBatch>();
+    repasseBatches.forEach((b) => {
+      if (b.id) map.set(b.id, b);
     });
-    const setupList: Payment[] = [];
-    const monthlyList: Payment[] = [];
+    return map;
+  }, [repasseBatches]);
 
-    const extractCode = (link?: string) => {
-      if (!link) return "";
-      const match = link.match(/\/(?:c|i)\/([a-zA-Z0-9_-]+)/);
-      return match ? match[1].toLowerCase() : link.replace(/https?:\/\/[^\/]+\/(c|i)\//g, "").trim().toLowerCase();
-    };
-
-    const setupCode = extractCode(client.setupPaymentLink);
-    const monthlyCode = extractCode(client.monthlyPaymentLink);
-
-    rawList.forEach((p) => {
-      const pAmount = Number(p.amount || (p as any).value || 0);
-      const pId = String(p.id || (p as any).asaasPaymentId || "").toLowerCase();
-      const invoiceUrl = String((p as any).invoiceUrl || "").toLowerCase();
-      const desc = String((p as any).description || "").toLowerCase();
-      const subId = (p as any).subscription || (p as any).asaasSubscriptionId;
-      const isInst = Boolean((p as any).installment || p.installmentNumber);
-
-      let isSetup = false;
-
-      // 1. PRIORIDADE: Se o tipo já veio explicitamente gravado no objeto de pagamento
-      if (p.type === "configuration") {
-        isSetup = true;
-      } else if (p.type === "monthly") {
-        isSetup = false;
-      }
-      // 2. Se tem vínculo explícito de assinatura ou código de link mensal
-      else if (subId || (monthlyCode && (pId.includes(monthlyCode) || invoiceUrl.includes(monthlyCode)))) {
-        isSetup = false;
-      }
-      // 3. Se tem vínculo com o link de setup ou carnê de parcelamento
-      else if (isInst || (setupCode && (pId.includes(setupCode) || invoiceUrl.includes(setupCode)))) {
-        isSetup = true;
-      }
-      // 4. Descrição
-      else if (desc.includes("setup") || desc.includes("config") || desc.includes("implan") || desc.includes("taxa") || /parcela\s*(\d+)/i.test(desc)) {
-        isSetup = true;
-      } else if (desc.includes("mensal") || desc.includes("assinatura") || desc.includes("recorren")) {
-        isSetup = false;
-      }
-      // 5. Comparação com a Taxa de Setup (com margem para juros/descontos)
-      else if (setupFee > 0 && !subId && setupList.length < totalSetupInst && (Math.abs(expectedSetupInstAmount - pAmount) < (expectedSetupInstAmount * 0.25 + 5) || Math.abs(setupFee - pAmount) < (setupFee * 0.25 + 5))) {
-        isSetup = true;
-      } else if (monthlyFee > 0 && Math.abs(monthlyFee - pAmount) < (monthlyFee * 0.25 + 5)) {
-        isSetup = false;
-      } else {
-        isSetup = setupFee > 0 && setupList.length < totalSetupInst;
-      }
-
-      if (isSetup) {
-        setupList.push({
-          ...p,
-          type: "configuration",
-          installmentNumber: p.installmentNumber || (setupList.length + 1),
-          totalInstallments: p.totalInstallments || totalSetupInst
-        });
-      } else {
-        // Identificação precisa da competência (Mês de Referência)
-        let resolvedMonthRef = "";
-        const descMatch = (desc || "").match(/(\d{2}\/\d{4})/);
-        if (descMatch) {
-          resolvedMonthRef = descMatch[1];
-        } else if (p.monthReference) {
-          resolvedMonthRef = p.monthReference;
-        } else if (p.dueDate && p.dueDate.includes("-")) {
-          const parts = p.dueDate.split("-");
-          resolvedMonthRef = `${parts[1]}/${parts[0]}`;
-        } else if (p.status === "paid" && p.paidDate && p.paidDate.includes("-")) {
-          const parts = p.paidDate.split("-");
-          resolvedMonthRef = `${parts[1]}/${parts[0]}`;
-        }
-
-        monthlyList.push({
-          ...p,
-          type: "monthly",
-          amount: (p.status !== "paid" && !(p as any).asaasPaymentId && monthlyFee > 0) ? monthlyFee : Number(p.amount || (p as any).value || 0),
-          monthReference: resolvedMonthRef
-        });
-      }
-    });
-
-    // Deduplicar e filtrar rigorosamente faturas mensais por Mês de Referência / ID
-    const uniqueMonthlyByRef = new Map<string, Payment>();
-    const now = new Date();
-    const currentMonthYear = `${String(now.getMonth() + 1).padStart(2, "0")}/${now.getFullYear()}`;
-
-    // Verificar se existe alguma mensalidade paga
-    const hasPaidMonthly = monthlyList.some(m => m.status === "paid");
-
-    monthlyList.forEach((m) => {
-      // Se a fatura está PENDENTE e pertence a um mês futuro (> mês atual) enquanto o cliente já está em dia, não polui
-      if (m.status !== "paid") {
-        if (m.monthReference && m.monthReference > currentMonthYear && hasPaidMonthly) {
-          return;
-        }
-        if (m.dueDate) {
-          const dueTime = new Date(m.dueDate).getTime();
-          const diffDays = (dueTime - now.getTime()) / (1000 * 60 * 60 * 24);
-          if (diffDays > 30 && hasPaidMonthly) {
-            return;
+  // Mapa de comissões congeladas por item já pago dentro de lotes salvos (evita recálculo retroativo)
+  const frozenBatchCommissionMap = useMemo(() => {
+    const byBatchAndItem = new Map<string, number>();
+    const byItemOnly = new Map<string, number>();
+    repasseBatches.forEach((b) => {
+      (b.items || []).forEach((it) => {
+        const rawComm = it.commissionAmount ?? it.comm;
+        if (rawComm !== undefined && rawComm !== null && !isNaN(Number(rawComm))) {
+          const val = Math.round(Number(rawComm) * 100) / 100;
+          if (b.id && it.clientLeadId && it.paymentId) {
+            byBatchAndItem.set(`${b.id}__${it.clientLeadId}__${it.paymentId}`, val);
+          }
+          if (it.clientLeadId && it.paymentId) {
+            byItemOnly.set(`${it.clientLeadId}__${it.paymentId}`, val);
           }
         }
-      }
-
-      const key = m.monthReference || (m.dueDate && m.dueDate.includes("-") ? `${m.dueDate.split("-")[1]}/${m.dueDate.split("-")[0]}` : (m as any).asaasPaymentId || m.id || "atual");
-      const existing = uniqueMonthlyByRef.get(key);
-      if (!existing) {
-        uniqueMonthlyByRef.set(key, m);
-      } else {
-        const repassePaid = existing.commissionPaidToEgn || m.commissionPaidToEgn;
-        const repasseDate = existing.egnRepassePaidDate || m.egnRepassePaidDate;
-        const repasseProof = existing.egnRepasseProofUrl || m.egnRepasseProofUrl;
-        const repasseProofName = existing.egnRepasseProofName || m.egnRepasseProofName;
-        const repasseNotes = existing.egnRepasseNotes || m.egnRepasseNotes;
-        const repasseBatch = existing.egnRepasseBatchId || m.egnRepasseBatchId;
-
-        let chosen = existing;
-        if (m.status === "paid" && existing.status !== "paid") {
-          chosen = m;
-        } else if (!(existing as any).invoiceUrl && (m as any).invoiceUrl) {
-          chosen = m;
-        }
-
-        uniqueMonthlyByRef.set(key, {
-          ...chosen,
-          commissionPaidToEgn: repassePaid,
-          egnRepassePaidDate: repasseDate,
-          egnRepasseProofUrl: repasseProof,
-          egnRepasseProofName: repasseProofName,
-          egnRepasseNotes: repasseNotes,
-          egnRepasseBatchId: repasseBatch
-        });
-      }
+      });
     });
+    return { byBatchAndItem, byItemOnly };
+  }, [repasseBatches]);
 
-    const deduplicatedMonthlyList = Array.from(uniqueMonthlyByRef.values());
+  // Resolve a comissão de um pagamento:
+  // - Se JÁ FOI REPASSADO à EGN: respeita o valor oficial congelado no lote/pagamento (nunca altera o passado).
+  // - Se AINDA ESTÁ PENDENTE (daqui para frente): aplica 10% após abater R$ 2,98 de tarifas Asaas (R$ 1,99 + R$ 0,99).
+  const resolvePaymentCommission = (clientLeadId: string, p: Payment): number => {
+    const amt = Number(p.amount || 0);
+    if (p.commissionPaidToEgn === true) {
+      if (p.egnRepasseBatchId) {
+        const exactKey = `${p.egnRepasseBatchId}__${clientLeadId}__${p.id}`;
+        if (frozenBatchCommissionMap.byBatchAndItem.has(exactKey)) {
+          return frozenBatchCommissionMap.byBatchAndItem.get(exactKey)!;
+        }
+      }
+      const itemKey = `${clientLeadId}__${p.id}`;
+      if (frozenBatchCommissionMap.byItemOnly.has(itemKey)) {
+        return frozenBatchCommissionMap.byItemOnly.get(itemKey)!;
+      }
+      if (p.egnCommissionAmount !== undefined && p.egnCommissionAmount !== null && !isNaN(Number(p.egnCommissionAmount))) {
+        return Math.round(Number(p.egnCommissionAmount) * 100) / 100;
+      }
+    }
+    return calcEgnCommissionSingle(amt);
+  };
 
-    // Limpar IDs falsos do Asaas em parcelas de setup que ainda não foram pagas ou geradas
-    const cleanedSetupList = setupList.map((s, idx) => {
-      const instNum = s.installmentNumber || (idx + 1);
-      if (s.status !== "paid" && !(s as any).installment) {
-        const { asaasPaymentId, ...rest } = s as any;
+  const getPaymentProof = (p: Payment): { url: string; name: string; date?: string; batchTotal?: number } | null => {
+    if (p.egnRepasseBatchId) {
+      const batch = batchProofMap.get(p.egnRepasseBatchId);
+      if (batch?.proofUrl) {
         return {
-          ...rest,
-          installmentNumber: instNum
+          url: batch.proofUrl,
+          name: batch.proofName || p.egnRepasseProofName || "comprovante_pix",
+          date: batch.date || p.egnRepassePaidDate,
+          batchTotal: batch.totalAmount
         };
       }
+    }
+    if (p.egnRepasseProofUrl) {
       return {
-        ...s,
-        installmentNumber: instNum
+        url: p.egnRepasseProofUrl,
+        name: p.egnRepasseProofName || "comprovante_pix",
+        date: p.egnRepassePaidDate
       };
-    });
-
-    let finalSetupList: Payment[] = [];
-    if (setupFee > 0) {
-      const isGlobalSetupPaid = client.setupPaymentStatus === "paid" || client.configurationFeePaid === true;
-      const isGlobalSetupPartial = client.setupPaymentStatus === "partial";
-      const baseDueDateStr = client.setupDueDate || client.contractConfig?.setupDueDate;
-
-      for (let i = 1; i <= totalSetupInst; i++) {
-        const found = cleanedSetupList.find(s => s.installmentNumber === i) || 
-                      (cleanedSetupList[i - 1] && (!cleanedSetupList[i - 1].installmentNumber || cleanedSetupList[i - 1].installmentNumber === i) ? cleanedSetupList[i - 1] : undefined);
-        
-        if (found) {
-          finalSetupList.push({
-            ...found,
-            installmentNumber: i,
-            totalInstallments: totalSetupInst
-          });
-        } else {
-          const isPaid = isGlobalSetupPaid || (isGlobalSetupPartial && i === 1);
-          let dueDateObj: Date;
-          if (baseDueDateStr) {
-            const parts = baseDueDateStr.split("-");
-            const bYear = parseInt(parts[0], 10);
-            const bMonth = parseInt(parts[1], 10) - 1;
-            const bDay = parseInt(parts[2], 10);
-            dueDateObj = new Date(bYear, bMonth + (i - 1), bDay);
-          } else {
-            const today = new Date();
-            dueDateObj = new Date(today.getFullYear(), today.getMonth() + (i - 1), today.getDate());
-          }
-
-          finalSetupList.push({
-            id: `setup_inst_${i}_${client.id}`,
-            type: "configuration",
-            dueDate: dueDateObj.toISOString().split("T")[0],
-            amount: expectedSetupInstAmount,
-            status: isPaid ? "paid" : "pending",
-            installmentNumber: i,
-            totalInstallments: totalSetupInst,
-            paidDate: isPaid ? (client.updatedAt ? client.updatedAt.split("T")[0] : new Date().toISOString().split("T")[0]) : undefined
-          });
-        }
-      }
-
-      const extras = cleanedSetupList.filter(s => s.installmentNumber && s.installmentNumber > totalSetupInst);
-      if (extras.length > 0) {
-        finalSetupList.push(...extras);
-      }
-    } else {
-      finalSetupList = [...cleanedSetupList];
     }
-
-    deduplicatedMonthlyList.sort((a, b) => {
-      const tA = new Date(a.dueDate || a.paidDate || 0).getTime();
-      const tB = new Date(b.dueDate || b.paidDate || 0).getTime();
-      return tB - tA;
-    });
-
-    let finalMonthlyList = [...deduplicatedMonthlyList];
-
-    const hasCurrentMonthMonthly = finalMonthlyList.some(m => {
-      if (m.monthReference && m.monthReference === currentMonthYear) return true;
-      if (m.dueDate && m.dueDate.includes("-")) {
-        const parts = m.dueDate.split("-");
-        if (`${parts[1]}/${parts[0]}` === currentMonthYear) return true;
-      }
-      if (m.paidDate && m.paidDate.includes("-")) {
-        const parts = m.paidDate.split("-");
-        if (`${parts[1]}/${parts[0]}` === currentMonthYear) return true;
-      }
-      return false;
-    });
-
-    if (!hasCurrentMonthMonthly && monthlyFee > 0) {
-      let dueDay = 10;
-      if (client.firstMonthlyDueDate && client.firstMonthlyDueDate.includes("-")) {
-        dueDay = parseInt(client.firstMonthlyDueDate.split("-")[2], 10) || 10;
-      } else if (client.contractConfig?.firstMonthlyDueDate && client.contractConfig.firstMonthlyDueDate.includes("-")) {
-        dueDay = parseInt(client.contractConfig.firstMonthlyDueDate.split("-")[2], 10) || 10;
-      } else {
-        const pastMonthly = finalMonthlyList.find(m => m.dueDate || m.paidDate);
-        if (pastMonthly) {
-          const refDate = pastMonthly.dueDate || pastMonthly.paidDate;
-          if (refDate && refDate.includes("-")) {
-            dueDay = parseInt(refDate.split("-")[2], 10) || 10;
-          }
-        } else if (client.contractData?.signedAt) {
-          dueDay = new Date(client.contractData.signedAt).getDate();
-        } else if (client.createdAt) {
-          dueDay = new Date(client.createdAt).getDate();
-        }
-      }
-      const safeDay = Math.min(28, Math.max(1, dueDay));
-      const curM = String(now.getMonth() + 1).padStart(2, "0");
-      const curY = now.getFullYear();
-      const calculatedDueDate = `${curY}-${curM}-${String(safeDay).padStart(2, "0")}`;
-
-      finalMonthlyList.push({
-        id: `monthly_${client.id}_${currentMonthYear.replace("/", "_")}`,
-        type: "monthly",
-        dueDate: calculatedDueDate,
-        amount: monthlyFee,
-        status: "pending",
-        monthReference: currentMonthYear
-      });
-    }
-
-    finalMonthlyList.sort((a, b) => {
-      const tA = new Date(a.dueDate || a.paidDate || 0).getTime();
-      const tB = new Date(b.dueDate || b.paidDate || 0).getTime();
-      return tB - tA;
-    });
-
-    return { setupList: finalSetupList, monthlyList: finalMonthlyList, totalSetupInst, expectedSetupInstAmount };
+    return null;
   };
 
-  const handleSaveBatchMonthlyRepasse = async () => {
+  const getRepasseItemKey = (item: RepasseItem) => `${item.clientLeadId}__${item.payment.id}`;
+
+  const handleSaveBatchMonthlyRepasse = async (itemsToProcess: RepasseItem[]) => {
     if (isReadOnly) return;
     if (!repasseDate) {
       alert("Por favor, selecione a data do repasse.");
       return;
     }
 
-    let itemsToProcess = [...allPendingRepasses];
     if (itemsToProcess.length === 0) {
-      alert("Não há repasses pendentes de pagamentos efetivamente recebidos para dar baixa.");
+      alert("Nenhum pagamento selecionado para dar baixa neste lote.");
       return;
     }
 
@@ -1214,8 +1058,55 @@ export default function ClientFinanceTab({ leads, isReadOnly }: ClientFinanceTab
         itemsByClient[item.clientLeadId].push(item);
       });
 
-      let totalBatchAmountRepassed = 0;
+      const grossCollectedAmount = Math.round(
+        itemsToProcess.reduce((acc, it) => acc + Number(it.payment.amount || 0), 0) * 100
+      ) / 100;
+      const asaasFeesAmount = Math.round(
+        itemsToProcess.reduce((acc, it) => acc + Math.min(Number(it.payment.amount || 0), ASAAS_TOTAL_TRANSACTION_FEE), 0) * 100
+      ) / 100;
+      const netCollectedAmount = Math.round(
+        itemsToProcess.reduce((acc, it) => acc + calcNetAmountAfterAsaasFee(Number(it.payment.amount || 0)), 0) * 100
+      ) / 100;
+      const totalBatchAmountRepassed = Math.round(
+        itemsToProcess.reduce((acc, it) => acc + it.commissionAmount, 0) * 100
+      ) / 100;
 
+      const defaultNotes = batchCutoffMode === "cycle"
+        ? `Repasse 10% EGN • Ciclo ${formatDateBr(batchCycleStart)} a ${formatDateBr(batchCycleEnd)}`
+        : "Repasse 10% EGN";
+      const finalNotes = repasseNotes.trim() || defaultNotes;
+
+      // 1. Salva o lote consolidado (e o comprovante único compactado) na coleção egn_repasses
+      const batchDocRef = doc(db, "egn_repasses", batchId);
+      await setDoc(batchDocRef, cleanForFirestore({
+        id: batchId,
+        date: repasseDate,
+        cycleStart: batchCutoffMode === "cycle" ? batchCycleStart : undefined,
+        cycleEnd: batchCutoffMode === "cycle" ? batchCycleEnd : undefined,
+        grossCollectedAmount,
+        asaasFeesAmount,
+        netCollectedAmount,
+        totalAmount: totalBatchAmountRepassed,
+        itemCount: itemsToProcess.length,
+        proofUrl: repasseProofFile || null,
+        proofName: repasseProofFileName || null,
+        notes: finalNotes,
+        items: itemsToProcess.map(it => ({
+          clientLeadId: it.clientLeadId,
+          clientName: it.clientName,
+          company: it.company,
+          paymentId: it.payment.id,
+          paymentType: it.payment.type,
+          paymentAmount: it.payment.amount,
+          commissionAmount: it.commissionAmount,
+          paidDate: it.payment.paidDate || it.payment.dueDate,
+          monthReference: it.payment.monthReference,
+          installmentNumber: it.payment.installmentNumber
+        })),
+        createdAt: new Date().toISOString()
+      }));
+
+      // 2. Marca cada pagamento nos leads com referência leve ao lote (sem duplicar base64 em dezenas de documentos)
       for (const clientId of Object.keys(itemsByClient)) {
         const targetLead = leads.find(l => l.id === clientId);
         if (!targetLead) continue;
@@ -1224,23 +1115,24 @@ export default function ClientFinanceTab({ leads, isReadOnly }: ClientFinanceTab
         const existingPayments = [...(targetLead.payments || [])];
 
         clientItems.forEach(item => {
-          const idx = existingPayments.findIndex(p => 
-            p.id === item.payment.id || 
+          const idx = existingPayments.findIndex(p =>
+            p.id === item.payment.id ||
             ((p as any).asaasPaymentId && (p as any).asaasPaymentId === item.payment.id) ||
             (p.type === item.payment.type && item.payment.monthReference && p.monthReference === item.payment.monthReference) ||
             (p.type === "configuration" && item.payment.installmentNumber && p.installmentNumber === item.payment.installmentNumber)
           );
 
           if (idx !== -1) {
+            const { egnRepasseProofUrl: _oldProof, ...rest } = existingPayments[idx] as any;
             existingPayments[idx] = {
-              ...existingPayments[idx],
+              ...rest,
               status: "paid",
-              paidDate: existingPayments[idx].paidDate || item.payment.paidDate || repasseDate,
+              paidDate: existingPayments[idx].paidDate || item.payment.paidDate || item.payment.dueDate || repasseDate,
               commissionPaidToEgn: true,
+              egnCommissionAmount: item.commissionAmount,
               egnRepassePaidDate: repasseDate,
-              egnRepasseProofUrl: repasseProofFile || undefined,
               egnRepasseProofName: repasseProofFileName || undefined,
-              egnRepasseNotes: repasseNotes.trim() ? repasseNotes.trim() : "Repasse 10% EGN",
+              egnRepasseNotes: finalNotes,
               egnRepasseBatchId: batchId
             };
           } else {
@@ -1250,27 +1142,26 @@ export default function ClientFinanceTab({ leads, isReadOnly }: ClientFinanceTab
               dueDate: item.payment.dueDate || repasseDate,
               amount: item.payment.amount,
               status: "paid",
-              paidDate: item.payment.paidDate || repasseDate,
+              paidDate: item.payment.paidDate || item.payment.dueDate || repasseDate,
               monthReference: item.payment.monthReference,
               installmentNumber: item.payment.installmentNumber,
               totalInstallments: item.payment.totalInstallments,
               commissionPaidToEgn: true,
+              egnCommissionAmount: item.commissionAmount,
               egnRepassePaidDate: repasseDate,
-              egnRepasseProofUrl: repasseProofFile || undefined,
               egnRepasseProofName: repasseProofFileName || undefined,
-              egnRepasseNotes: repasseNotes.trim() ? repasseNotes.trim() : "Repasse 10% EGN",
+              egnRepasseNotes: finalNotes,
               egnRepasseBatchId: batchId
             });
           }
         });
 
-        const clientBatchTotal = clientItems.reduce((acc, curr) => acc + curr.commissionAmount, 0);
-        totalBatchAmountRepassed += clientBatchTotal;
+        const clientBatchTotal = Math.round(clientItems.reduce((acc, curr) => acc + curr.commissionAmount, 0) * 100) / 100;
 
         const newHistoryItem: HistoryItem = {
           id: Math.random().toString(36).substr(2, 9),
           date: new Date().toISOString(),
-          text: `Repasse EGN de 10% (R$ ${formatMoney(clientBatchTotal)}) quitado e registrado com sucesso em ${formatDateBr(repasseDate)}.`,
+          text: `Repasse EGN de 10% líq. (R$ ${formatMoney(clientBatchTotal)}) quitado e registrado em ${formatDateBr(repasseDate)}.`,
           type: "payment"
         };
 
@@ -1282,43 +1173,18 @@ export default function ClientFinanceTab({ leads, isReadOnly }: ClientFinanceTab
         }));
       }
 
-      // Salva o registro consolidado do lote de repasse na coleção egn_repasses
-      try {
-        const batchDocRef = doc(db, "egn_repasses", batchId);
-        await setDoc(batchDocRef, cleanForFirestore({
-          id: batchId,
-          date: repasseDate,
-          totalAmount: totalBatchAmountRepassed,
-          proofUrl: repasseProofFile || null,
-          proofName: repasseProofFileName || null,
-          notes: repasseNotes.trim() || null,
-          items: itemsToProcess.map(it => ({
-            clientLeadId: it.clientLeadId,
-            clientName: it.clientName,
-            company: it.company,
-            paymentId: it.payment.id,
-            paymentType: it.payment.type,
-            paymentAmount: it.payment.amount,
-            commissionAmount: it.commissionAmount,
-            paidDate: it.payment.paidDate,
-            monthReference: it.payment.monthReference,
-            installmentNumber: it.payment.installmentNumber
-          })),
-          createdAt: new Date().toISOString()
-        }));
-      } catch (errBatch) {
-        console.warn("Aviso ao salvar lote egn_repasses:", errBatch);
-      }
-
       setShowBatchModal(false);
       setRepasseProofFile(null);
       setRepasseProofFileName(null);
       setRepasseNotes("");
+      setBatchExcludedKeys({});
       setSavingRepasse(false);
-      alert(`Fechamento concluído com sucesso! Repasse de R$ ${formatMoney(totalBatchAmountRepassed)} registrado e saldo zerado.`);
-    } catch (err) {
+      setShowMonthlyReport(true);
+      setRepasseFilterTab("comprovantes");
+      alert(`Fechamento concluído com sucesso! Repasse de R$ ${formatMoney(totalBatchAmountRepassed)} (${itemsToProcess.length} recebimentos) registrado.`);
+    } catch (err: any) {
       console.error(err);
-      alert("Erro ao processar o repasse.");
+      alert("Erro ao processar o repasse: " + (err?.message || "verifique a conexão e tente novamente."));
       setSavingRepasse(false);
     }
   };
@@ -1407,7 +1273,8 @@ export default function ClientFinanceTab({ leads, isReadOnly }: ClientFinanceTab
     }
   };
 
-  // Tallies
+  // Tallies: TODOS os leads (incluindo histórico pago de clientes inativados) entram nos recebimentos e repasses;
+  // apenas clientes ativos entram na previsão "A Receber".
   let totalSetupReceived = 0;
   let totalSetupPending = 0;
   let totalMonthlyReceived = 0;
@@ -1420,22 +1287,23 @@ export default function ClientFinanceTab({ leads, isReadOnly }: ClientFinanceTab
   const allPendingRepasses: RepasseItem[] = [];
   const allPaidRepasses: RepasseItem[] = [];
 
-  clients.forEach(c => {
+  leads.forEach(c => {
+    const isClientActive = c.isActive !== false;
     const { setupList, monthlyList } = normalizeClientPayments(c);
     const combinedPayments = [...setupList, ...monthlyList];
 
     combinedPayments.forEach(p => {
+      const amt = Number(p.amount || 0);
       const isPaid = p.status === "paid";
-      if (isPaid) {
-        totalReceived += p.amount;
+      if (isPaid && amt > 0) {
+        totalReceived += amt;
         if (p.type === "configuration") {
-          totalSetupReceived += p.amount;
+          totalSetupReceived += amt;
         } else {
-          totalMonthlyReceived += p.amount;
+          totalMonthlyReceived += amt;
         }
-        const comm = (p as any).egnCommissionAmount !== undefined && (p as any).egnCommissionAmount !== null
-          ? Number((p as any).egnCommissionAmount)
-          : calcEgnCommissionSingle(p.amount);
+        // Repasses já quitados preservam o valor oficial pago no comprovante; pendentes aplicam 10% após abater R$ 2,98 (R$ 1,99 + R$ 0,99)
+        const comm = resolvePaymentCommission(c.id, p);
         const item: RepasseItem = {
           clientLeadId: c.id,
           clientName: c.name,
@@ -1451,15 +1319,27 @@ export default function ClientFinanceTab({ leads, isReadOnly }: ClientFinanceTab
           totalEgnCommissionPending += comm;
           allPendingRepasses.push(item);
         }
-      } else {
-        totalPending += p.amount;
+      } else if (!isPaid && isClientActive && amt > 0) {
+        totalPending += amt;
         if (p.type === "configuration") {
-          totalSetupPending += p.amount;
+          totalSetupPending += amt;
         } else {
-          totalMonthlyPending += p.amount;
+          totalMonthlyPending += amt;
         }
       }
     });
+  });
+
+  // Ordenar pendentes e pagos do mais recente para o mais antigo
+  allPendingRepasses.sort((a, b) => {
+    const dA = (a.payment.paidDate || a.payment.dueDate || "").split("T")[0];
+    const dB = (b.payment.paidDate || b.payment.dueDate || "").split("T")[0];
+    return dB.localeCompare(dA);
+  });
+  allPaidRepasses.sort((a, b) => {
+    const dA = (a.payment.egnRepassePaidDate || a.payment.paidDate || a.payment.dueDate || "").split("T")[0];
+    const dB = (b.payment.egnRepassePaidDate || b.payment.paidDate || b.payment.dueDate || "").split("T")[0];
+    return dB.localeCompare(dA);
   });
 
   // Arredondamento dos totais
@@ -1472,25 +1352,246 @@ export default function ClientFinanceTab({ leads, isReadOnly }: ClientFinanceTab
   totalEgnCommissionPaid = Math.round(totalEgnCommissionPaid * 100) / 100;
   totalEgnCommissionPending = Math.round(totalEgnCommissionPending * 100) / 100;
 
-  // Recebimentos filtrados por período personalizado
+  // Itens elegíveis dentro do Modal de Fechamento (respeitando corte até dia 24 quando no modo ciclo)
+  const batchEligibleItems = useMemo(() => {
+    if (batchCutoffMode === "all") return allPendingRepasses;
+    return allPendingRepasses.filter(it => {
+      const payDate = (it.payment.paidDate || it.payment.dueDate || "").split("T")[0];
+      if (!payDate) return true;
+      if (batchCycleEnd && payDate > batchCycleEnd) return false;
+      return true;
+    });
+  }, [allPendingRepasses, batchCutoffMode, batchCycleEnd]);
+
+  const batchSelectedItems = useMemo(() => {
+    return batchEligibleItems.filter(it => !batchExcludedKeys[getRepasseItemKey(it)]);
+  }, [batchEligibleItems, batchExcludedKeys]);
+
+  const batchSelectedGross = useMemo(() => {
+    return Math.round(batchSelectedItems.reduce((acc, it) => acc + Number(it.payment.amount || 0), 0) * 100) / 100;
+  }, [batchSelectedItems]);
+
+  const batchSelectedFees = useMemo(() => {
+    return Math.round(batchSelectedItems.reduce((acc, it) => acc + Math.min(Number(it.payment.amount || 0), ASAAS_TOTAL_TRANSACTION_FEE), 0) * 100) / 100;
+  }, [batchSelectedItems]);
+
+  const batchSelectedNet = useMemo(() => {
+    return Math.round(batchSelectedItems.reduce((acc, it) => acc + calcNetAmountAfterAsaasFee(Number(it.payment.amount || 0)), 0) * 100) / 100;
+  }, [batchSelectedItems]);
+
+  const batchSelectedCommission = useMemo(() => {
+    return Math.round(batchSelectedItems.reduce((acc, it) => acc + it.commissionAmount, 0) * 100) / 100;
+  }, [batchSelectedItems]);
+
+  // Lista consolidada de Lotes & Comprovantes (lê egn_repasses preservando o valor oficial pago no PIX + agrupa legados se houver)
+  const unifiedRepasseBatches = useMemo(() => {
+    const knownBatchIds = new Set(repasseBatches.map(b => b.id));
+    const coveredPaymentKeys = new Set<string>();
+
+    const normalizedStored: Array<EgnRepasseBatch & {
+      isLegacyGroup?: boolean;
+      hasAsaasFeeDeduction: boolean;
+      liveTotalCommission: number;
+      liveGross: number;
+      liveFees: number;
+      liveNet: number;
+    }> = repasseBatches.map(b => {
+      const items = Array.isArray(b.items) ? b.items : [];
+      items.forEach(it => {
+        if (it.clientLeadId && it.paymentId) {
+          coveredPaymentKeys.add(`${it.clientLeadId}__${it.paymentId}`);
+        }
+      });
+
+      const itemsGrossSum = items.length > 0
+        ? Math.round(items.reduce((acc, it) => acc + Number(it.paymentAmount ?? it.amount ?? 0), 0) * 100) / 100
+        : 0;
+      const liveGross = Number(b.grossCollectedAmount || itemsGrossSum || 0);
+      const hasAsaasFeeDeduction = Number(b.asaasFeesAmount || 0) > 0;
+      const liveFees = hasAsaasFeeDeduction ? Number(b.asaasFeesAmount || 0) : 0;
+      const liveNet = hasAsaasFeeDeduction
+        ? Number(b.netCollectedAmount || Math.max(0, Math.round((liveGross - liveFees) * 100) / 100))
+        : liveGross;
+
+      // Preserva sempre o valor oficial quitado no comprovante PIX (totalAmount salvo no lote)
+      const itemsSavedCommSum = items.length > 0
+        ? Math.round(items.reduce((acc, it) => acc + Number(it.commissionAmount ?? it.comm ?? 0), 0) * 100) / 100
+        : 0;
+      const liveTotalCommission = Number(b.totalAmount || itemsSavedCommSum || 0);
+
+      return {
+        ...b,
+        hasAsaasFeeDeduction,
+        liveGross: Math.round(liveGross * 100) / 100,
+        liveFees: Math.round(liveFees * 100) / 100,
+        liveNet: Math.round(liveNet * 100) / 100,
+        liveTotalCommission: Math.round(liveTotalCommission * 100) / 100
+      };
+    });
+
+    // Agrupar pagamentos legados já quitados que não possuem documento na coleção egn_repasses
+    const legacyGroups = new Map<string, RepasseItem[]>();
+    allPaidRepasses.forEach(it => {
+      const pKey = `${it.clientLeadId}__${it.payment.id}`;
+      if (it.payment.egnRepasseBatchId && knownBatchIds.has(it.payment.egnRepasseBatchId)) return;
+      if (coveredPaymentKeys.has(pKey)) return;
+
+      const groupKey = it.payment.egnRepasseBatchId || `legacy_${it.payment.egnRepassePaidDate || "sem_data"}`;
+      const arr = legacyGroups.get(groupKey) || [];
+      arr.push(it);
+      legacyGroups.set(groupKey, arr);
+    });
+
+    const legacyBatches: Array<EgnRepasseBatch & {
+      isLegacyGroup?: boolean;
+      hasAsaasFeeDeduction: boolean;
+      liveTotalCommission: number;
+      liveGross: number;
+      liveFees: number;
+      liveNet: number;
+    }> = [];
+    legacyGroups.forEach((items, groupKey) => {
+      const proofHolder = items.find(i => i.payment.egnRepasseProofUrl);
+      const dateStr = items[0]?.payment?.egnRepassePaidDate || "";
+      const notesStr = items.find(i => i.payment.egnRepasseNotes)?.payment?.egnRepasseNotes || "Repasse 10% EGN";
+      const liveGross = Math.round(items.reduce((acc, i) => acc + Number(i.payment.amount || 0), 0) * 100) / 100;
+      const liveTotalCommission = Math.round(items.reduce((acc, i) => acc + i.commissionAmount, 0) * 100) / 100;
+
+      legacyBatches.push({
+        id: groupKey,
+        isLegacyGroup: true,
+        hasAsaasFeeDeduction: false,
+        date: dateStr,
+        totalAmount: liveTotalCommission,
+        grossCollectedAmount: liveGross,
+        asaasFeesAmount: 0,
+        netCollectedAmount: liveGross,
+        itemCount: items.length,
+        proofUrl: proofHolder?.payment?.egnRepasseProofUrl || null,
+        proofName: proofHolder?.payment?.egnRepasseProofName || null,
+        notes: notesStr,
+        items: items.map(i => ({
+          clientLeadId: i.clientLeadId,
+          clientName: i.clientName,
+          company: i.company,
+          paymentId: i.payment.id,
+          paymentType: i.payment.type,
+          paymentAmount: i.payment.amount,
+          commissionAmount: i.commissionAmount,
+          paidDate: i.payment.paidDate || i.payment.dueDate,
+          monthReference: i.payment.monthReference,
+          installmentNumber: i.payment.installmentNumber
+        })),
+        createdAt: dateStr || "",
+        liveGross,
+        liveFees: 0,
+        liveNet: liveGross,
+        liveTotalCommission
+      });
+    });
+
+    const combined = [...normalizedStored, ...legacyBatches];
+    combined.sort((a, b) => {
+      const dateDiff = String(b.date || "").localeCompare(String(a.date || ""));
+      if (dateDiff !== 0) return dateDiff;
+      return String(b.createdAt || "").localeCompare(String(a.createdAt || ""));
+    });
+    return combined;
+  }, [repasseBatches, allPaidRepasses]);
+
+  // Total oficial já repassado à EGN (soma exata dos lotes/comprovantes quitados)
+  const officialTotalEgnPaid = useMemo(() => {
+    if (unifiedRepasseBatches.length > 0) {
+      return Math.round(unifiedRepasseBatches.reduce((acc, b) => acc + b.liveTotalCommission, 0) * 100) / 100;
+    }
+    return totalEgnCommissionPaid;
+  }, [unifiedRepasseBatches, totalEgnCommissionPaid]);
+
+  // Verifica se o período filtrado corresponde exatamente a um ciclo já fechado e quitado em egn_repasses
+  const matchedSettledCycleBatch = useMemo(() => {
+    if (!periodStartDate || !periodEndDate) return null;
+    return unifiedRepasseBatches.find(b => b.cycleStart === periodStartDate && b.cycleEnd === periodEndDate) || null;
+  }, [unifiedRepasseBatches, periodStartDate, periodEndDate]);
+
+  // Recebimentos filtrados por período personalizado (inclui TODOS os leads com pagamentos confirmados, inclusive inativados)
   const isPeriodFilterActive = Boolean(periodStartDate || periodEndDate);
   const periodFilteredPayments = useMemo(() => {
     if (!periodStartDate && !periodEndDate) return [];
 
+    // Se o período corresponde exatamente a um ciclo já fechado/quitado, exibe os itens oficiais daquele lote + eventuais pendentes no intervalo
+    if (matchedSettledCycleBatch) {
+      const batchItemKeys = new Set<string>();
+      const list: RepasseItem[] = (matchedSettledCycleBatch.items || []).map(it => {
+        const amt = Number(it.paymentAmount ?? it.amount ?? 0);
+        const comm = Number(it.commissionAmount ?? it.comm ?? 0);
+        if (it.clientLeadId && it.paymentId) {
+          batchItemKeys.add(`${it.clientLeadId}__${it.paymentId}`);
+        }
+        return {
+          clientLeadId: it.clientLeadId,
+          clientName: it.clientName,
+          company: it.company || "Empresa Individual",
+          payment: {
+            id: it.paymentId,
+            type: it.paymentType || "monthly",
+            amount: amt,
+            dueDate: it.paidDate || matchedSettledCycleBatch.date,
+            paidDate: it.paidDate,
+            status: "paid",
+            monthReference: it.monthReference,
+            installmentNumber: it.installmentNumber,
+            commissionPaidToEgn: true,
+            egnCommissionAmount: comm,
+            egnRepassePaidDate: matchedSettledCycleBatch.date,
+            egnRepasseBatchId: matchedSettledCycleBatch.id,
+            egnRepasseProofName: matchedSettledCycleBatch.proofName || undefined,
+            egnRepasseNotes: matchedSettledCycleBatch.notes || undefined
+          },
+          commissionAmount: Math.round(comm * 100) / 100
+        };
+      });
+
+      // Anexar qualquer pagamento ainda PENDENTE de repasse que tenha caído dentro desse intervalo
+      leads.forEach(c => {
+        const { setupList, monthlyList } = normalizeClientPayments(c);
+        [...setupList, ...monthlyList].forEach(p => {
+          const amt = Number(p.amount || 0);
+          if (p.status === "paid" && amt > 0 && p.commissionPaidToEgn !== true) {
+            const payDate = (p.paidDate || p.dueDate || "").split("T")[0];
+            if (!payDate || payDate < periodStartDate || payDate > periodEndDate) return;
+            if (batchItemKeys.has(`${c.id}__${p.id}`)) return;
+            list.push({
+              clientLeadId: c.id,
+              clientName: c.name,
+              company: c.company || "Empresa Individual",
+              payment: p,
+              commissionAmount: calcEgnCommissionSingle(amt)
+            });
+          }
+        });
+      });
+
+      list.sort((a, b) => {
+        const tA = new Date(a.payment.paidDate || a.payment.dueDate || 0).getTime();
+        const tB = new Date(b.payment.paidDate || b.payment.dueDate || 0).getTime();
+        return tB - tA;
+      });
+      return list;
+    }
+
     const list: RepasseItem[] = [];
-    clients.forEach(c => {
+    leads.forEach(c => {
       const { setupList, monthlyList } = normalizeClientPayments(c);
       const combined = [...setupList, ...monthlyList];
       combined.forEach(p => {
-        if (p.status === "paid" && p.amount > 0) {
+        const amt = Number(p.amount || 0);
+        if (p.status === "paid" && amt > 0) {
           const payDate = (p.paidDate || p.dueDate || "").split("T")[0];
           if (!payDate) return;
           if (periodStartDate && payDate < periodStartDate) return;
           if (periodEndDate && payDate > periodEndDate) return;
 
-          const comm = (p as any).egnCommissionAmount !== undefined && (p as any).egnCommissionAmount !== null
-            ? Number((p as any).egnCommissionAmount)
-            : calcEgnCommissionSingle(p.amount);
+          const comm = resolvePaymentCommission(c.id, p);
 
           list.push({
             clientLeadId: c.id,
@@ -1510,38 +1611,55 @@ export default function ClientFinanceTab({ leads, isReadOnly }: ClientFinanceTab
     });
 
     return list;
-  }, [clients, periodStartDate, periodEndDate]);
+  }, [leads, periodStartDate, periodEndDate, matchedSettledCycleBatch, frozenBatchCommissionMap]);
 
   const periodTotalReceived = useMemo(() => {
-    const sum = periodFilteredPayments.reduce((acc, it) => acc + it.payment.amount, 0);
+    const sum = periodFilteredPayments.reduce((acc, it) => acc + Number(it.payment.amount || 0), 0);
     return Math.round(sum * 100) / 100;
   }, [periodFilteredPayments]);
+
+  const periodUsesAsaasFee = useMemo(() => {
+    if (matchedSettledCycleBatch) return matchedSettledCycleBatch.hasAsaasFeeDeduction;
+    return periodFilteredPayments.some(it => it.payment.commissionPaidToEgn !== true);
+  }, [matchedSettledCycleBatch, periodFilteredPayments]);
+
+  const periodAsaasFees = useMemo(() => {
+    if (matchedSettledCycleBatch && !matchedSettledCycleBatch.hasAsaasFeeDeduction) {
+      const pendingOnly = periodFilteredPayments.filter(it => it.payment.commissionPaidToEgn !== true);
+      const sum = pendingOnly.reduce((acc, it) => acc + Math.min(Number(it.payment.amount || 0), ASAAS_TOTAL_TRANSACTION_FEE), 0);
+      return Math.round(sum * 100) / 100;
+    }
+    const sum = periodFilteredPayments.reduce((acc, it) => acc + Math.min(Number(it.payment.amount || 0), ASAAS_TOTAL_TRANSACTION_FEE), 0);
+    return Math.round(sum * 100) / 100;
+  }, [periodFilteredPayments, matchedSettledCycleBatch]);
+
+  const periodNetReceived = useMemo(() => {
+    return Math.round(Math.max(0, periodTotalReceived - periodAsaasFees) * 100) / 100;
+  }, [periodTotalReceived, periodAsaasFees]);
 
   const periodSetupReceived = useMemo(() => {
     const sum = periodFilteredPayments
       .filter(it => it.payment.type === "configuration")
-      .reduce((acc, it) => acc + it.payment.amount, 0);
+      .reduce((acc, it) => acc + Number(it.payment.amount || 0), 0);
     return Math.round(sum * 100) / 100;
   }, [periodFilteredPayments]);
 
   const periodMonthlyReceived = useMemo(() => {
     const sum = periodFilteredPayments
       .filter(it => it.payment.type === "monthly")
-      .reduce((acc, it) => acc + it.payment.amount, 0);
-    return Math.round(sum * 100) / 100;
-  }, [periodFilteredPayments]);
-
-  const periodEgnCommission = useMemo(() => {
-    const sum = periodFilteredPayments.reduce((acc, it) => acc + it.commissionAmount, 0);
+      .reduce((acc, it) => acc + Number(it.payment.amount || 0), 0);
     return Math.round(sum * 100) / 100;
   }, [periodFilteredPayments]);
 
   const periodEgnPaid = useMemo(() => {
+    if (matchedSettledCycleBatch) {
+      return matchedSettledCycleBatch.liveTotalCommission;
+    }
     const sum = periodFilteredPayments
       .filter(it => it.payment.commissionPaidToEgn === true)
       .reduce((acc, it) => acc + it.commissionAmount, 0);
     return Math.round(sum * 100) / 100;
-  }, [periodFilteredPayments]);
+  }, [periodFilteredPayments, matchedSettledCycleBatch]);
 
   const periodEgnPending = useMemo(() => {
     const sum = periodFilteredPayments
@@ -1550,46 +1668,106 @@ export default function ClientFinanceTab({ leads, isReadOnly }: ClientFinanceTab
     return Math.round(sum * 100) / 100;
   }, [periodFilteredPayments]);
 
+  const periodEgnCommission = useMemo(() => {
+    return Math.round((periodEgnPaid + periodEgnPending) * 100) / 100;
+  }, [periodEgnPaid, periodEgnPending]);
+
   const periodRepassedItems = useMemo(() => {
     return periodFilteredPayments.filter(it => it.payment.commissionPaidToEgn === true);
   }, [periodFilteredPayments]);
 
-  const periodProofItem = useMemo(() => {
-    return periodRepassedItems.find(it => it.payment.egnRepasseProofUrl);
-  }, [periodRepassedItems]);
+  const periodProofResolved = useMemo(() => {
+    if (matchedSettledCycleBatch?.proofUrl) {
+      return {
+        url: matchedSettledCycleBatch.proofUrl,
+        name: matchedSettledCycleBatch.proofName || "comprovante_pix.jpg",
+        date: matchedSettledCycleBatch.date,
+        batchTotal: matchedSettledCycleBatch.liveTotalCommission
+      };
+    }
+    for (const it of periodRepassedItems) {
+      const resolved = getPaymentProof(it.payment);
+      if (resolved) return resolved;
+    }
+    return null;
+  }, [matchedSettledCycleBatch, periodRepassedItems, batchProofMap]);
 
-  const periodHasProof = Boolean(periodProofItem);
+  const periodHasProof = Boolean(periodProofResolved);
 
   const unattachedRepasses = useMemo(() => {
-    return allPaidRepasses.filter(it => !it.payment.egnRepasseProofUrl);
-  }, [allPaidRepasses]);
+    return allPaidRepasses.filter(it => !getPaymentProof(it.payment));
+  }, [allPaidRepasses, batchProofMap]);
 
-  const handleOpenAttachProofForItems = (items: RepasseItem[], customTitle?: string) => {
-    if (items.length === 0) {
+  const handleOpenAttachProofForItems = (
+    items: RepasseItem[],
+    customTitle?: string,
+    opts?: { batchId?: string; cycleStart?: string; cycleEnd?: string; existingProofUrl?: string | null; existingProofName?: string | null; existingDate?: string; existingNotes?: string | null }
+  ) => {
+    if (items.length === 0 && !opts?.batchId) {
       alert("Nenhum pagamento repassado encontrado para anexar comprovante.");
       return;
     }
     const totalComm = items.reduce((acc, it) => acc + it.commissionAmount, 0);
-    const existingProof = items.find(it => it.payment.egnRepasseProofUrl);
-    const repasseDateFound = items[0]?.payment?.egnRepassePaidDate || new Date().toISOString().split("T")[0];
-    const notesFound = items[0]?.payment?.egnRepasseNotes || `Repasse EGN - ${items.length} pagamento(s)`;
+    const existingResolved = items.map(it => getPaymentProof(it.payment)).find(Boolean);
+    const repasseDateFound = opts?.existingDate || items[0]?.payment?.egnRepassePaidDate || new Date().toISOString().split("T")[0];
+    const notesFound = opts?.existingNotes || items[0]?.payment?.egnRepasseNotes || `Repasse EGN - ${items.length} pagamento(s)`;
 
     setAttachProofModal({
       isOpen: true,
+      batchId: opts?.batchId,
+      cycleStart: opts?.cycleStart,
+      cycleEnd: opts?.cycleEnd,
       title: customTitle || "Anexar Comprovante PIX de Repasse EGN",
       description: `Vincular comprovante de transferência PIX a ${items.length} pagamento(s) quitado(s)`,
       totalAmount: Math.round(totalComm * 100) / 100,
       paidDate: repasseDateFound,
       notes: notesFound,
-      proofUrl: existingProof?.payment?.egnRepasseProofUrl || null,
-      proofName: existingProof?.payment?.egnRepasseProofName || null,
+      proofUrl: opts?.existingProofUrl ?? existingResolved?.url ?? null,
+      proofName: opts?.existingProofName ?? existingResolved?.name ?? null,
       targetItems: items.map(it => ({
         clientLeadId: it.clientLeadId,
         paymentId: it.payment.id,
         clientName: it.clientName,
         amount: it.payment.amount,
-        comm: it.commissionAmount
+        comm: it.commissionAmount,
+        paidDate: it.payment.paidDate || it.payment.dueDate,
+        paymentType: it.payment.type,
+        monthReference: it.payment.monthReference,
+        installmentNumber: it.payment.installmentNumber
       }))
+    });
+  };
+
+  const handleOpenAttachProofForBatch = (batch: EgnRepasseBatch & { isLegacyGroup?: boolean; hasAsaasFeeDeduction?: boolean; liveTotalCommission: number }) => {
+    const itemsList = (batch.items || []).map(it => {
+      const amt = Number(it.paymentAmount ?? it.amount ?? 0);
+      const comm = Number(it.commissionAmount ?? it.comm ?? calcEgnCommissionSingle(amt));
+      return {
+        clientLeadId: it.clientLeadId,
+        paymentId: it.paymentId,
+        clientName: it.clientName,
+        amount: amt,
+        comm,
+        paidDate: it.paidDate,
+        paymentType: it.paymentType,
+        monthReference: it.monthReference,
+        installmentNumber: it.installmentNumber
+      };
+    });
+
+    setAttachProofModal({
+      isOpen: true,
+      batchId: batch.isLegacyGroup ? undefined : batch.id,
+      cycleStart: batch.cycleStart,
+      cycleEnd: batch.cycleEnd,
+      title: batch.proofUrl ? "Substituir Comprovante PIX do Lote" : "Anexar Comprovante PIX ao Lote",
+      description: `Lote de ${formatDateBr(batch.date)} • ${itemsList.length} pagamento(s)`,
+      totalAmount: batch.liveTotalCommission || batch.totalAmount,
+      paidDate: batch.date || new Date().toISOString().split("T")[0],
+      notes: batch.notes || `Repasse EGN (${formatDateBr(batch.date)})`,
+      proofUrl: batch.proofUrl || null,
+      proofName: batch.proofName || null,
+      targetItems: itemsList
     });
   };
 
@@ -1601,20 +1779,31 @@ export default function ClientFinanceTab({ leads, isReadOnly }: ClientFinanceTab
     }
     const pStartStr = periodStartDate ? formatDateBr(periodStartDate) : "Início";
     const pEndStr = periodEndDate ? formatDateBr(periodEndDate) : "Hoje";
+    // Se todos os itens pertencem ao mesmo lote salvo, atualiza o próprio lote
+    const distinctBatchIds = Array.from(new Set(repassedItems.map(it => it.payment.egnRepasseBatchId).filter(Boolean)));
+    const matchingBatchId = distinctBatchIds.length === 1 && batchProofMap.has(distinctBatchIds[0]!)
+      ? distinctBatchIds[0]!
+      : undefined;
+
     handleOpenAttachProofForItems(
-      repassedItems, 
-      `Comprovante PIX - Período ${pStartStr} a ${pEndStr}`
+      repassedItems,
+      `Comprovante PIX - Período ${pStartStr} a ${pEndStr}`,
+      {
+        batchId: matchingBatchId,
+        cycleStart: periodStartDate || undefined,
+        cycleEnd: periodEndDate || undefined
+      }
     );
   };
 
   const handleOpenAttachProofForSingleItem = (item: RepasseItem) => {
     handleOpenAttachProofForItems(
-      [item], 
+      [item],
       `Comprovante PIX - ${item.clientName}`
     );
   };
 
-  const handleModalProofFileUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
+  const handleModalProofFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
 
@@ -1623,16 +1812,16 @@ export default function ClientFinanceTab({ leads, isReadOnly }: ClientFinanceTab
       return;
     }
 
-    const reader = new FileReader();
-    reader.onloadend = () => {
-      const base64String = reader.result as string;
+    try {
+      const compressed = await compressProofFile(file);
       setAttachProofModal(prev => prev ? ({
         ...prev,
-        proofUrl: base64String,
-        proofName: file.name
+        proofUrl: compressed.url,
+        proofName: compressed.name
       }) : null);
-    };
-    reader.readAsDataURL(file);
+    } catch (err: any) {
+      alert(err?.message || "Erro ao processar o comprovante.");
+    }
   };
 
   const handleSaveAttachedProof = async () => {
@@ -1644,8 +1833,52 @@ export default function ClientFinanceTab({ leads, isReadOnly }: ClientFinanceTab
 
     try {
       setSavingAttachProof(true);
-      const batchId = `repasse_anexo_${Date.now()}`;
-      
+      const batchId = attachProofModal.batchId || `repasse_anexo_${Date.now()}`;
+
+      const grossCollectedAmount = Math.round(
+        attachProofModal.targetItems.reduce((acc, i) => acc + Number(i.amount || 0), 0) * 100
+      ) / 100;
+      const asaasFeesAmount = Math.round(
+        attachProofModal.targetItems.reduce((acc, i) => acc + Math.min(Number(i.amount || 0), ASAAS_TOTAL_TRANSACTION_FEE), 0) * 100
+      ) / 100;
+      const netCollectedAmount = Math.round(
+        attachProofModal.targetItems.reduce((acc, i) => acc + calcNetAmountAfterAsaasFee(Number(i.amount || 0)), 0) * 100
+      ) / 100;
+
+      // 1. Salva ou atualiza o documento único do lote na coleção egn_repasses (preservando valores históricos já quitados)
+      const existingBatch = attachProofModal.batchId ? batchProofMap.get(attachProofModal.batchId) : undefined;
+      const preserveHistoricalNoFee = Boolean(existingBatch && !existingBatch.asaasFeesAmount);
+      const batchDocRef = doc(db, "egn_repasses", batchId);
+      await setDoc(batchDocRef, cleanForFirestore({
+        id: batchId,
+        date: attachProofModal.paidDate,
+        cycleStart: attachProofModal.cycleStart || existingBatch?.cycleStart || undefined,
+        cycleEnd: attachProofModal.cycleEnd || existingBatch?.cycleEnd || undefined,
+        grossCollectedAmount: existingBatch?.grossCollectedAmount || grossCollectedAmount || 0,
+        asaasFeesAmount: preserveHistoricalNoFee ? 0 : (existingBatch?.asaasFeesAmount ?? asaasFeesAmount),
+        netCollectedAmount: preserveHistoricalNoFee
+          ? (existingBatch?.grossCollectedAmount || grossCollectedAmount || 0)
+          : (existingBatch?.netCollectedAmount ?? netCollectedAmount),
+        totalAmount: attachProofModal.totalAmount,
+        proofUrl: attachProofModal.proofUrl,
+        proofName: attachProofModal.proofName || "comprovante_pix.jpg",
+        notes: attachProofModal.notes,
+        itemCount: attachProofModal.targetItems.length,
+        items: attachProofModal.targetItems.map(it => ({
+          clientLeadId: it.clientLeadId,
+          clientName: it.clientName,
+          paymentId: it.paymentId,
+          paymentType: it.paymentType,
+          paymentAmount: it.amount,
+          commissionAmount: it.comm,
+          paidDate: it.paidDate,
+          monthReference: it.monthReference,
+          installmentNumber: it.installmentNumber
+        })),
+        createdAt: existingBatch?.createdAt || new Date().toISOString()
+      }));
+
+      // 2. Vincula apenas a referência leve (egnRepasseBatchId) nos pagamentos dos leads (evita estourar limite de 1MB do Firestore)
       const groupedByLead = new Map<string, typeof attachProofModal.targetItems>();
       attachProofModal.targetItems.forEach(it => {
         const arr = groupedByLead.get(it.clientLeadId) || [];
@@ -1664,12 +1897,13 @@ export default function ClientFinanceTab({ leads, isReadOnly }: ClientFinanceTab
           const matchBySetupInst = p.type === "configuration" && items.some(it => it.paymentId === `setup_inst_${p.installmentNumber}_${targetLead.id}`);
 
           if (matchById || matchByAsaas || matchBySetupInst) {
+            const { egnRepasseProofUrl: _removedOldBase64, ...rest } = p as any;
             return {
-              ...p,
+              ...rest,
               commissionPaidToEgn: true,
               egnRepassePaidDate: attachProofModal.paidDate,
-              egnRepasseProofUrl: attachProofModal.proofUrl,
-              egnRepasseProofName: attachProofModal.proofName || "comprovante_pix.png",
+              egnRepasseBatchId: batchId,
+              egnRepasseProofName: attachProofModal.proofName || "comprovante_pix.jpg",
               egnRepasseNotes: attachProofModal.notes
             };
           }
@@ -1691,30 +1925,13 @@ export default function ClientFinanceTab({ leads, isReadOnly }: ClientFinanceTab
         }));
       }
 
-      try {
-        const batchDocRef = doc(db, "egn_repasses", batchId);
-        await setDoc(batchDocRef, cleanForFirestore({
-          id: batchId,
-          date: attachProofModal.paidDate,
-          totalAmount: attachProofModal.totalAmount,
-          proofUrl: attachProofModal.proofUrl,
-          proofName: attachProofModal.proofName,
-          notes: attachProofModal.notes,
-          itemCount: attachProofModal.targetItems.length,
-          items: attachProofModal.targetItems,
-          createdAt: new Date().toISOString()
-        }));
-      } catch (e) {
-        console.warn("Aviso ao salvar egn_repasses:", e);
-      }
-
       setSavingAttachProof(false);
       setAttachProofModal(null);
-      alert(`Comprovante anexado com sucesso a ${attachProofModal.targetItems.length} pagamento(s)!`);
-    } catch (err) {
+      alert(`Comprovante salvo e vinculado com sucesso a ${attachProofModal.targetItems.length} pagamento(s)!`);
+    } catch (err: any) {
       console.error(err);
       setSavingAttachProof(false);
-      alert("Erro ao salvar o comprovante.");
+      alert("Erro ao salvar o comprovante: " + (err?.message || "tente novamente."));
     }
   };
 
@@ -1946,9 +2163,45 @@ export default function ClientFinanceTab({ leads, isReadOnly }: ClientFinanceTab
             </button>
           )}
           <button
-            onClick={() => setShowMonthlyReport(!showMonthlyReport)}
+            type="button"
+            onClick={() => {
+              if (showMonthlyReport && repasseFilterTab === "comprovantes") {
+                setShowMonthlyReport(false);
+              } else {
+                setShowMonthlyReport(true);
+                setRepasseFilterTab("comprovantes");
+              }
+            }}
+            className={`flex items-center gap-1.5 text-xs font-bold py-2 px-3.5 rounded-xl transition cursor-pointer border shadow-sm ${
+              showMonthlyReport && repasseFilterTab === "comprovantes"
+                ? "bg-emerald-700 text-white border-emerald-700"
+                : "bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border-emerald-200"
+            }`}
+            title="Ver todos os comprovantes PIX e lotes de repasses pagos à EGN"
+          >
+            <FileCheck size={14} />
+            Comprovantes PIX
+            <span className={`text-[10px] font-black px-1.5 py-0.5 rounded-full ${
+              showMonthlyReport && repasseFilterTab === "comprovantes"
+                ? "bg-white/20 text-white"
+                : "bg-emerald-700 text-white"
+            }`}>
+              {unifiedRepasseBatches.length}
+            </span>
+          </button>
+          <button
+            onClick={() => {
+              if (showMonthlyReport && repasseFilterTab !== "comprovantes") {
+                setShowMonthlyReport(false);
+              } else {
+                setShowMonthlyReport(true);
+                setRepasseFilterTab("pendentes");
+              }
+            }}
             className={`flex items-center gap-1.5 text-xs font-bold py-2 px-4 rounded-xl transition cursor-pointer ${
-              showMonthlyReport ? "bg-[#613C26] text-white" : "bg-amber-50 hover:bg-amber-100 text-[#613C26] border border-amber-200/80"
+              showMonthlyReport && repasseFilterTab !== "comprovantes"
+                ? "bg-[#613C26] text-white"
+                : "bg-amber-50 hover:bg-amber-100 text-[#613C26] border border-amber-200/80"
             }`}
           >
             <BadgePercent size={14} />
@@ -1964,9 +2217,9 @@ export default function ClientFinanceTab({ leads, isReadOnly }: ClientFinanceTab
             onClick={() => setShowPeriodFilter(!showPeriodFilter)}
             className={`flex items-center gap-1.5 text-xs font-bold py-2 px-3.5 rounded-xl transition cursor-pointer border shadow-sm ${
               isPeriodFilterActive
-                ? "bg-[#424733] text-white border-[#424733]" 
-                : showPeriodFilter 
-                  ? "bg-slate-100 text-slate-800 border-slate-300" 
+                ? "bg-[#424733] text-white border-[#424733]"
+                : showPeriodFilter
+                  ? "bg-slate-100 text-slate-800 border-slate-300"
                   : "bg-white hover:bg-slate-50 text-slate-700 border-slate-200"
             }`}
             title="Filtrar por período personalizado de recebimentos"
@@ -1992,42 +2245,57 @@ export default function ClientFinanceTab({ leads, isReadOnly }: ClientFinanceTab
               </div>
               <div>
                 <h4 className="font-extrabold text-base text-[#424733] uppercase tracking-wider">
-                  Relatório & Controle de Repasses EGN (10%)
+                  Relatório & Controle de Repasses EGN (10% Líq.)
                 </h4>
-                <p className="text-xs text-slate-500">Ciclo mensal encerrado dia 24 | Repasse único efetuado dia 25</p>
+                <p className="text-xs text-slate-500">
+                  Ciclo fechado até dia 24 (repasse dia 25) • Desconto automático Asaas: R$ 1,99 PIX/boleto + R$ 0,99 envio = R$ 2,98/recebimento
+                </p>
               </div>
             </div>
             {!isReadOnly && (
               <button
                 type="button"
                 onClick={() => {
-                  setShowBatchModal(true);
+                  const closed = getLastClosedCycle();
+                  setBatchCutoffMode("cycle");
+                  setBatchCycleStart(closed.start);
+                  setBatchCycleEnd(closed.end);
+                  setBatchExcludedKeys({});
                   setRepasseDate(getSuggested25thDate());
+                  setShowBatchModal(true);
                 }}
                 className="bg-rose-700 hover:bg-rose-800 text-white font-bold py-2.5 px-4 rounded-xl text-xs transition flex items-center gap-1.5 shadow-md cursor-pointer"
               >
                 <Upload size={14} />
-                Quitar Repasse Mensal (Dia 25 - Zerar Saldo)
+                Quitar Repasse Mensal (Ciclo até dia 24)
               </button>
             )}
           </div>
 
-          <div className="flex border-b border-slate-200">
+          <div className="flex flex-wrap border-b border-slate-200">
             <button
               onClick={() => setRepasseFilterTab("pendentes")}
               className={`py-2.5 px-4 font-bold text-xs border-b-2 transition flex items-center gap-2 cursor-pointer ${
-                repasseFilterTab === "pendentes" ? "border-rose-600 text-rose-700" : "border-transparent text-slate-500"
+                repasseFilterTab === "pendentes" ? "border-rose-600 text-rose-700" : "border-transparent text-slate-500 hover:text-slate-700"
               }`}
             >
               <Clock size={14} /> Repasses Pendentes ({allPendingRepasses.length})
             </button>
             <button
-              onClick={() => setRepasseFilterTab("historico")}
+              onClick={() => setRepasseFilterTab("comprovantes")}
               className={`py-2.5 px-4 font-bold text-xs border-b-2 transition flex items-center gap-2 cursor-pointer ${
-                repasseFilterTab === "historico" ? "border-emerald-600 text-emerald-700" : "border-transparent text-slate-500"
+                repasseFilterTab === "comprovantes" ? "border-emerald-700 text-emerald-800" : "border-transparent text-slate-500 hover:text-slate-700"
               }`}
             >
-              <History size={14} /> Histórico de Repasses ({allPaidRepasses.length})
+              <FileCheck size={14} /> Comprovantes & Lotes PIX ({unifiedRepasseBatches.length})
+            </button>
+            <button
+              onClick={() => setRepasseFilterTab("historico")}
+              className={`py-2.5 px-4 font-bold text-xs border-b-2 transition flex items-center gap-2 cursor-pointer ${
+                repasseFilterTab === "historico" ? "border-[#424733] text-[#424733]" : "border-transparent text-slate-500 hover:text-slate-700"
+              }`}
+            >
+              <History size={14} /> Histórico por Cliente ({allPaidRepasses.length})
             </button>
           </div>
 
@@ -2047,6 +2315,7 @@ export default function ClientFinanceTab({ leads, isReadOnly }: ClientFinanceTab
                     ? `Taxa de Setup (Parcela ${item.payment.installmentNumber || 1} de ${item.payment.totalInstallments || 3})`
                     : `Mensalidade Recorrente (${item.payment.monthReference || "Ciclo Vigente"})`;
                   const payDateStr = item.payment.paidDate || item.payment.dueDate;
+                  const netVal = calcNetAmountAfterAsaasFee(item.payment.amount);
 
                   return (
                     <div key={idx} className="p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3 hover:bg-slate-50 transition-colors">
@@ -2056,7 +2325,7 @@ export default function ClientFinanceTab({ leads, isReadOnly }: ClientFinanceTab
                           <span className="text-[10px] font-bold text-slate-400">({item.company})</span>
                         </div>
                         <p className="text-xs font-semibold text-slate-600">
-                          {payTypeDesc} • Valor Recebido do Cliente: <span className="font-bold text-[#424733]">R$ {formatMoney(item.payment.amount)}</span>
+                          {payTypeDesc} • Bruto: <span className="font-bold text-[#424733]">R$ {formatMoney(item.payment.amount)}</span> • Líq. (-R$ 2,98): <span className="font-bold text-slate-700">R$ {formatMoney(netVal)}</span>
                         </p>
                         {payDateStr && (
                           <p className="text-[10px] text-emerald-700 font-medium">
@@ -2066,7 +2335,7 @@ export default function ClientFinanceTab({ leads, isReadOnly }: ClientFinanceTab
                       </div>
                       <div className="flex items-center justify-between sm:justify-end gap-4 shrink-0">
                         <div className="text-right">
-                          <span className="text-[10px] uppercase font-bold text-slate-400 block">Comissão EGN (10%)</span>
+                          <span className="text-[10px] uppercase font-bold text-slate-400 block">Comissão EGN (10% Líq.)</span>
                           <span className="text-lg font-black text-rose-700">R$ {formatMoney(item.commissionAmount)}</span>
                         </div>
                         {!isReadOnly && (
@@ -2085,6 +2354,177 @@ export default function ClientFinanceTab({ leads, isReadOnly }: ClientFinanceTab
                 })
               )}
             </div>
+          ) : repasseFilterTab === "comprovantes" ? (
+            <div className="space-y-3">
+              {unifiedRepasseBatches.length === 0 ? (
+                <div className="p-8 text-center text-slate-500 border border-slate-200 rounded-xl">
+                  <div className="w-12 h-12 bg-slate-100 text-slate-400 rounded-full flex items-center justify-center mx-auto mb-2">
+                    <FileCheck size={24} />
+                  </div>
+                  <p className="font-extrabold text-slate-700 text-sm">Nenhum lote de repasse registrado ainda.</p>
+                  <p className="text-[11px] text-slate-400 mt-1">
+                    Todos os repasses quitados e seus comprovantes PIX aparecerão organizados aqui por data e ciclo.
+                  </p>
+                </div>
+              ) : (
+                unifiedRepasseBatches.map((batch, idx) => {
+                  const isExpanded = Boolean(expandedBatchIds[batch.id]);
+                  const batchNumber = unifiedRepasseBatches.length - idx;
+                  const itemCount = batch.items?.length || batch.itemCount || 0;
+                  const cycleLabel = batch.cycleStart && batch.cycleEnd
+                    ? `Ciclo ${formatDateBr(batch.cycleStart)} a ${formatDateBr(batch.cycleEnd)}`
+                    : null;
+
+                  return (
+                    <div key={batch.id} className="border border-slate-200 rounded-2xl overflow-hidden bg-white shadow-xs">
+                      <div className="p-4 flex flex-col lg:flex-row lg:items-center justify-between gap-4 bg-slate-50/70">
+                        <div className="space-y-1">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className="bg-[#424733] text-white text-[10px] font-black px-2.5 py-0.5 rounded-full uppercase">
+                              {batchNumber}º Repasse EGN
+                            </span>
+                            <span className="font-extrabold text-sm text-[#424733]">
+                              Pago em {batch.date ? formatDateBr(batch.date) : "Data não informada"}
+                            </span>
+                            {cycleLabel && (
+                              <span className="text-[11px] font-bold bg-emerald-50 text-emerald-800 border border-emerald-200 px-2 py-0.5 rounded-lg">
+                                {cycleLabel}
+                              </span>
+                            )}
+                            {batch.proofUrl ? (
+                              <span className="text-[10px] font-extrabold bg-emerald-100 text-emerald-800 px-2 py-0.5 rounded-full flex items-center gap-1">
+                                <Check size={11} /> Comprovante anexado
+                              </span>
+                            ) : (
+                              <span className="text-[10px] font-extrabold bg-amber-100 text-amber-800 px-2 py-0.5 rounded-full">
+                                Sem comprovante
+                              </span>
+                            )}
+                          </div>
+
+                          <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-slate-600 font-semibold">
+                            <span>{itemCount} pagamento(s)</span>
+                            <span>•</span>
+                            <span>Bruto recebido: <strong className="text-slate-800">R$ {formatMoney(batch.liveGross)}</strong></span>
+                            {batch.hasAsaasFeeDeduction && (
+                              <>
+                                <span>•</span>
+                                <span>Tarifas Asaas (-R$ 2,98/un): <strong className="text-rose-700">- R$ {formatMoney(batch.liveFees)}</strong></span>
+                                <span>•</span>
+                                <span>Líquido: <strong className="text-slate-800">R$ {formatMoney(batch.liveNet)}</strong></span>
+                              </>
+                            )}
+                          </div>
+
+                          {batch.notes && (
+                            <p className="text-[11px] text-slate-500 italic">{batch.notes}</p>
+                          )}
+                        </div>
+
+                        <div className="flex flex-wrap items-center gap-2.5 shrink-0">
+                          <div className="text-left lg:text-right mr-1">
+                            <span className="text-[10px] uppercase font-bold text-slate-400 block">
+                              {batch.hasAsaasFeeDeduction ? "Comissão EGN (10% Líq.)" : "Valor Quitado no PIX"}
+                            </span>
+                            <span className="text-xl font-black text-emerald-700">R$ {formatMoney(batch.liveTotalCommission)}</span>
+                          </div>
+
+                          {batch.proofUrl ? (
+                            <div className="flex items-center gap-1.5">
+                              <button
+                                type="button"
+                                onClick={() => setProofViewerModal({
+                                  url: batch.proofUrl!,
+                                  name: batch.proofName || `comprovante_repasse_${batch.date || batchNumber}.jpg`,
+                                  date: batch.date,
+                                  clientName: `${batchNumber}º Repasse EGN (${itemCount} itens)`,
+                                  amount: batch.liveTotalCommission
+                                })}
+                                className="bg-emerald-700 hover:bg-emerald-800 text-white font-extrabold text-xs py-2 px-3.5 rounded-xl flex items-center gap-1.5 transition cursor-pointer shadow-xs"
+                              >
+                                <Eye size={13} /> Ver Comprovante
+                              </button>
+                              <a
+                                href={batch.proofUrl}
+                                download={batch.proofName || `comprovante_repasse_${batch.date || batchNumber}.jpg`}
+                                className="bg-white hover:bg-slate-100 text-slate-700 border border-slate-200 font-bold text-xs py-2 px-2.5 rounded-xl flex items-center gap-1 transition cursor-pointer"
+                                title="Baixar comprovante"
+                              >
+                                <Download size={13} />
+                              </a>
+                              {!isReadOnly && (
+                                <button
+                                  type="button"
+                                  onClick={() => handleOpenAttachProofForBatch(batch)}
+                                  className="bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold text-xs py-2 px-2.5 rounded-xl transition cursor-pointer"
+                                  title="Substituir comprovante PIX"
+                                >
+                                  Substituir
+                                </button>
+                              )}
+                            </div>
+                          ) : (
+                            !isReadOnly && (
+                              <button
+                                type="button"
+                                onClick={() => handleOpenAttachProofForBatch(batch)}
+                                className="bg-amber-600 hover:bg-amber-700 text-white font-extrabold text-xs py-2 px-3.5 rounded-xl flex items-center gap-1.5 transition cursor-pointer shadow-xs"
+                              >
+                                <Paperclip size={13} /> Anexar Comprovante PIX
+                              </button>
+                            )
+                          )}
+
+                          {itemCount > 0 && (
+                            <button
+                              type="button"
+                              onClick={() => setExpandedBatchIds(prev => ({ ...prev, [batch.id]: !prev[batch.id] }))}
+                              className="text-xs font-bold text-slate-600 hover:text-[#424733] bg-white border border-slate-200 px-3 py-2 rounded-xl flex items-center gap-1 cursor-pointer transition"
+                            >
+                              {isExpanded ? <ChevronUp size={14} /> : <ChevronDown size={14} />}
+                              {isExpanded ? "Ocultar" : "Detalhes"}
+                            </button>
+                          )}
+                        </div>
+                      </div>
+
+                      {isExpanded && batch.items && batch.items.length > 0 && (
+                        <div className="border-t border-slate-200 divide-y divide-slate-100 max-h-64 overflow-y-auto text-xs bg-white">
+                          {batch.items.map((it, iIdx) => {
+                            const amt = Number(it.paymentAmount ?? it.amount ?? 0);
+                            const commAmt = Number(it.commissionAmount ?? it.comm ?? calcEgnCommissionSingle(amt));
+                            const netAmt = batch.hasAsaasFeeDeduction ? calcNetAmountAfterAsaasFee(amt) : amt;
+                            return (
+                              <div key={iIdx} className="px-4 py-2.5 flex items-center justify-between gap-2 hover:bg-slate-50">
+                                <div>
+                                  <p className="font-bold text-slate-800">{it.clientName}</p>
+                                  <p className="text-[11px] text-slate-500">
+                                    {it.paymentType === "configuration"
+                                      ? `Setup (Parcela ${it.installmentNumber || 1})`
+                                      : `Mensalidade (${it.monthReference || "Recorrente"})`}
+                                    {it.paidDate ? ` • Pago em ${formatDateBr(it.paidDate)}` : ""}
+                                  </p>
+                                </div>
+                                <div className="text-right">
+                                  <p className="text-[11px] text-slate-600 font-semibold">
+                                    {batch.hasAsaasFeeDeduction
+                                      ? `Bruto: R$ ${formatMoney(amt)} • Líq: R$ ${formatMoney(netAmt)}`
+                                      : `Recebido: R$ ${formatMoney(amt)}`}
+                                  </p>
+                                  <p className="text-xs font-black text-emerald-700">
+                                    {batch.hasAsaasFeeDeduction ? "10% Líq.:" : "Comissão quitada:"} R$ {formatMoney(commAmt)}
+                                  </p>
+                                </div>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })
+              )}
+            </div>
           ) : (
             <div className="space-y-3">
               {unattachedRepasses.length > 0 && !isReadOnly && (
@@ -2095,19 +2535,19 @@ export default function ClientFinanceTab({ leads, isReadOnly }: ClientFinanceTab
                     </div>
                     <div>
                       <p className="font-extrabold text-amber-900 text-xs">
-                        {unattachedRepasses.length} pagamento(s) repassados estão sem comprovante anexado.
+                        {unattachedRepasses.length} pagamento(s) repassados estão sem comprovante PIX anexado.
                       </p>
                       <p className="text-[11px] text-amber-700">
-                        Clique ao lado para anexar o comprovante de transferência do 2º repasse a todos esses pagamentos de uma só vez.
+                        Clique ao lado para anexar o comprovante de transferência PIX a todos esses pagamentos de uma só vez.
                       </p>
                     </div>
                   </div>
                   <button
                     type="button"
-                    onClick={() => handleOpenAttachProofForItems(unattachedRepasses, "Comprovante do 2º Repasse EGN")}
+                    onClick={() => handleOpenAttachProofForItems(unattachedRepasses, "Anexar Comprovante PIX aos Repasses")}
                     className="bg-amber-700 hover:bg-amber-800 text-white font-extrabold text-xs py-2 px-4 rounded-xl flex items-center justify-center gap-1.5 transition cursor-pointer shadow-sm shrink-0"
                   >
-                    <Upload size={13} /> Anexar Comprovante do 2º Repasse
+                    <Upload size={13} /> Anexar Comprovante PIX
                   </button>
                 </div>
               )}
@@ -2120,6 +2560,7 @@ export default function ClientFinanceTab({ leads, isReadOnly }: ClientFinanceTab
                     const payTypeDesc = item.payment.type === "configuration"
                       ? `Taxa de Setup (Parcela ${item.payment.installmentNumber || 1} de ${item.payment.totalInstallments || 3})`
                       : `Mensalidade Recorrente (${item.payment.monthReference || "Ciclo"})`;
+                    const resolvedProof = getPaymentProof(item.payment);
 
                     return (
                       <div key={idx} className="p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3 hover:bg-slate-50 transition-colors">
@@ -2129,7 +2570,7 @@ export default function ClientFinanceTab({ leads, isReadOnly }: ClientFinanceTab
                             <span className="text-[10px] font-bold text-slate-400">({item.company})</span>
                           </div>
                           <p className="text-xs font-semibold text-slate-600">
-                            {payTypeDesc} • Valor Recebido do Cliente: <span className="font-bold text-[#424733]">R$ {formatMoney(item.payment.amount)}</span>
+                            {payTypeDesc} • Valor Recebido: <span className="font-bold text-[#424733]">R$ {formatMoney(item.payment.amount)}</span>
                           </p>
                           <p className="text-[11px] text-emerald-700 font-bold flex items-center gap-1">
                             <Check size={13} className="text-emerald-600" />
@@ -2141,18 +2582,18 @@ export default function ClientFinanceTab({ leads, isReadOnly }: ClientFinanceTab
                         </div>
                         <div className="flex items-center justify-between sm:justify-end gap-3 shrink-0">
                           <div className="text-right mr-1">
-                            <span className="text-[10px] uppercase font-bold text-slate-400 block">Comissão Paga (10%)</span>
+                            <span className="text-[10px] uppercase font-bold text-slate-400 block">Comissão Paga</span>
                             <span className="text-lg font-black text-emerald-700">R$ {formatMoney(item.commissionAmount)}</span>
                           </div>
-                          {item.payment.egnRepasseProofUrl ? (
+                          {resolvedProof ? (
                             <button
                               type="button"
                               onClick={() => setProofViewerModal({
-                                url: item.payment.egnRepasseProofUrl!,
-                                name: item.payment.egnRepasseProofName || "comprovante",
-                                date: item.payment.egnRepassePaidDate,
+                                url: resolvedProof.url,
+                                name: resolvedProof.name,
+                                date: resolvedProof.date || item.payment.egnRepassePaidDate,
                                 clientName: item.clientName,
-                                amount: item.commissionAmount
+                                amount: resolvedProof.batchTotal || item.commissionAmount
                               })}
                               className="bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold py-1.5 px-3 rounded-lg text-xs cursor-pointer flex items-center gap-1"
                               title="Visualizar Comprovante do PIX"
@@ -2202,7 +2643,9 @@ export default function ClientFinanceTab({ leads, isReadOnly }: ClientFinanceTab
               </div>
               <div>
                 <h4 className="font-extrabold text-sm text-[#424733]">Consulta por Período de Recebimento</h4>
-                <p className="text-xs text-slate-500">Defina uma data inicial e final para apurar exatamente o total recebido e o repasse EGN no intervalo.</p>
+                <p className="text-xs text-slate-500">
+                  Ciclos fechados até dia 24 (repasse dia 25) com desconto automático das tarifas Asaas (R$ 1,99 PIX/boleto + R$ 0,99 envio = R$ 2,98/item).
+                </p>
               </div>
             </div>
             {isPeriodFilterActive && (
@@ -2219,7 +2662,7 @@ export default function ClientFinanceTab({ leads, isReadOnly }: ClientFinanceTab
             )}
           </div>
 
-          {/* Inputs de Data e Atalhos Rápidos */}
+          {/* Inputs de Data e Atalhos Rápidos Dinâmicos */}
           <div className="flex flex-col lg:flex-row lg:items-center gap-4 justify-between">
             <div className="flex flex-wrap items-center gap-3">
               <div className="flex items-center gap-2">
@@ -2243,61 +2686,34 @@ export default function ClientFinanceTab({ leads, isReadOnly }: ClientFinanceTab
               </div>
             </div>
 
-            {/* Presets / Atalhos de Ciclos */}
+            {/* Presets / Atalhos Dinâmicos de Ciclos */}
             <div className="flex flex-wrap items-center gap-1.5">
               <span className="text-[11px] font-bold text-slate-400 mr-1">Atalhos:</span>
-              <button
-                type="button"
-                onClick={() => {
-                  setPeriodStartDate("2026-08-25");
-                  setPeriodEndDate("2026-09-24");
-                }}
-                className="text-[11px] font-bold px-2.5 py-1.5 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-700 border border-slate-200 cursor-pointer transition"
-                title="Ciclo anterior até 24/09 (Quitado em 25/09)"
-              >
-                Ciclo 25/08 a 24/09
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setPeriodStartDate("2026-09-25");
-                  setPeriodEndDate("2026-10-24");
-                }}
-                className="text-[11px] font-bold px-2.5 py-1.5 rounded-lg bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border border-emerald-200 cursor-pointer transition"
-                title="Ciclo atual a repassar em 25/10"
-              >
-                Ciclo 25/09 a 24/10
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setPeriodStartDate("2026-09-01");
-                  setPeriodEndDate("2026-09-30");
-                }}
-                className="text-[11px] font-bold px-2.5 py-1.5 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-700 border border-slate-200 cursor-pointer transition"
-              >
-                Setembro/2026
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setPeriodStartDate("2026-10-01");
-                  setPeriodEndDate("2026-10-31");
-                }}
-                className="text-[11px] font-bold px-2.5 py-1.5 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-700 border border-slate-200 cursor-pointer transition"
-              >
-                Outubro/2026
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setPeriodStartDate("2026-01-01");
-                  setPeriodEndDate("2026-12-31");
-                }}
-                className="text-[11px] font-bold px-2.5 py-1.5 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-700 border border-slate-200 cursor-pointer transition"
-              >
-                Ano 2026
-              </button>
+              {dynamicCyclePresets.map((preset) => {
+                const isSelected = periodStartDate === preset.start && periodEndDate === preset.end;
+                return (
+                  <button
+                    key={preset.id}
+                    type="button"
+                    onClick={() => {
+                      setPeriodStartDate(preset.start);
+                      setPeriodEndDate(preset.end);
+                    }}
+                    className={`text-[11px] font-bold px-2.5 py-1.5 rounded-lg border cursor-pointer transition ${
+                      isSelected
+                        ? "bg-[#424733] text-white border-[#424733] shadow-xs"
+                        : preset.isLatestClosed
+                          ? "bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border-emerald-300"
+                          : preset.isCurrentOpen
+                            ? "bg-amber-50 hover:bg-amber-100 text-amber-800 border-amber-200"
+                            : "bg-slate-100 hover:bg-slate-200 text-slate-700 border-slate-200"
+                    }`}
+                    title={preset.title || `${formatDateBr(preset.start)} a ${formatDateBr(preset.end)}`}
+                  >
+                    {preset.label}
+                  </button>
+                );
+              })}
             </div>
           </div>
 
@@ -2308,18 +2724,18 @@ export default function ClientFinanceTab({ leads, isReadOnly }: ClientFinanceTab
                 <div className="flex items-center gap-2">
                   <span className="text-base">📅</span>
                   <p>
-                    <strong>Nenhum período selecionado.</strong> Preencha a <strong>Data Inicial</strong> e <strong>Data Final</strong> acima ou clique em um dos atalhos rápidos para apurar exatamente o total recebido, taxas de setup, mensalidades e comissão EGN daquele intervalo.
+                    <strong>Nenhum período selecionado.</strong> Preencha a <strong>Data Inicial</strong> e <strong>Data Final</strong> acima ou clique em um dos atalhos rápidos para apurar exatamente o bruto recebido, tarifas Asaas (-R$ 2,98/item), base líquida e comissão EGN (10%) daquele intervalo.
                   </p>
                 </div>
                 <button
                   type="button"
                   onClick={() => {
-                    setPeriodStartDate("2026-08-25");
-                    setPeriodEndDate("2026-09-24");
+                    setPeriodStartDate(defaultClosedCycle.start);
+                    setPeriodEndDate(defaultClosedCycle.end);
                   }}
                   className="px-3 py-1.5 rounded-lg bg-[#859159] hover:bg-[#727d4c] text-white font-bold text-xs shrink-0 cursor-pointer transition shadow-xs"
                 >
-                  Ver Ciclo Fechado (25/08 a 24/09)
+                  Ver Último Ciclo Fechado ({defaultClosedCycle.label.replace("Ciclo ", "")})
                 </button>
               </div>
             </div>
@@ -2331,7 +2747,7 @@ export default function ClientFinanceTab({ leads, isReadOnly }: ClientFinanceTab
               <div className="flex items-center justify-between">
                 <span className="text-xs font-extrabold text-[#424733] flex items-center gap-1.5">
                   <CheckCircle2 size={14} className="text-emerald-600" />
-                  Apuração de {periodStartDate ? formatDateBr(periodStartDate) : "Início"} até {periodEndDate ? formatDateBr(periodEndDate) : "Hoje"}:
+                  Apuração de {periodStartDate ? formatDateBr(periodStartDate) : "Início"} até {periodEndDate ? formatDateBr(periodEndDate) : "Hoje"} ({periodFilteredPayments.length} recebimentos):
                 </span>
                 <button
                   type="button"
@@ -2352,12 +2768,24 @@ export default function ClientFinanceTab({ leads, isReadOnly }: ClientFinanceTab
                     <span>•</span>
                     <span>Mensal: R$ {formatMoney(periodMonthlyReceived)}</span>
                   </div>
+                  {periodUsesAsaasFee && periodAsaasFees > 0 && (
+                    <div className="text-[10px] font-bold text-slate-500 mt-1 pt-1 border-t border-slate-200/80">
+                      Tarifas Asaas (-R$ 2,98/un): <span className="text-rose-700">- R$ {formatMoney(periodAsaasFees)}</span>
+                      <span className="block text-[#424733]">Base Líquida: R$ {formatMoney(periodNetReceived)}</span>
+                    </div>
+                  )}
                 </div>
 
                 <div className="bg-amber-50/70 p-3 rounded-xl border border-amber-200">
-                  <span className="text-[10px] uppercase font-bold text-amber-800 block">Comissão EGN (10%)</span>
+                  <span className="text-[10px] uppercase font-bold text-amber-800 block">
+                    {periodUsesAsaasFee ? "Comissão EGN (10% Líq.)" : "Comissão EGN (Lote Quitado)"}
+                  </span>
                   <p className="text-lg font-black text-amber-900 mt-0.5">R$ {formatMoney(periodEgnCommission)}</p>
-                  <span className="text-[10px] text-amber-700 font-medium block mt-1">10% sobre o apurado no período</span>
+                  <span className="text-[10px] text-amber-700 font-medium block mt-1">
+                    {periodUsesAsaasFee
+                      ? "10% após abater R$ 1,99 (PIX/boleto) + R$ 0,99 (envio) por recebimento"
+                      : "Valor oficial congelado conforme comprovante PIX quitado"}
+                  </span>
                 </div>
 
                 <div className="bg-emerald-50/70 p-3 rounded-xl border border-emerald-200 flex flex-col justify-between">
@@ -2371,19 +2799,17 @@ export default function ClientFinanceTab({ leads, isReadOnly }: ClientFinanceTab
 
                   {periodEgnPaid > 0 && (
                     <div className="mt-2.5 pt-2 border-t border-emerald-200/80">
-                      {periodHasProof ? (
+                      {periodHasProof && periodProofResolved ? (
                         <div className="flex items-center gap-1.5">
                           <button
                             type="button"
                             onClick={() => {
-                              if (periodProofItem?.payment?.egnRepasseProofUrl) {
-                                setProofViewerModal({
-                                  url: periodProofItem.payment.egnRepasseProofUrl,
-                                  name: periodProofItem.payment.egnRepasseProofName || "comprovante_pix",
-                                  date: periodProofItem.payment.egnRepassePaidDate,
-                                  amount: periodEgnPaid
-                                });
-                              }
+                              setProofViewerModal({
+                                url: periodProofResolved.url,
+                                name: periodProofResolved.name,
+                                date: periodProofResolved.date,
+                                amount: periodProofResolved.batchTotal || periodEgnPaid
+                              });
                             }}
                             className="flex-1 bg-emerald-700 hover:bg-emerald-800 text-white font-black text-[10px] py-1.5 px-2 rounded-lg flex items-center justify-center gap-1 transition cursor-pointer shadow-xs"
                           >
@@ -2405,7 +2831,7 @@ export default function ClientFinanceTab({ leads, isReadOnly }: ClientFinanceTab
                           <button
                             type="button"
                             onClick={handleOpenAttachProofForPeriod}
-                            className="w-full bg-emerald-600 hover:bg-emerald-700 text-white font-black text-[11px] py-1.5 px-2.5 rounded-lg flex items-center justify-center gap-1.5 transition cursor-pointer shadow-sm hover:shadow-md animate-pulse"
+                            className="w-full bg-emerald-600 hover:bg-emerald-700 text-white font-black text-[11px] py-1.5 px-2.5 rounded-lg flex items-center justify-center gap-1.5 transition cursor-pointer shadow-sm hover:shadow-md"
                             title="Inserir comprovante PIX de transferência deste repasse"
                           >
                             <Paperclip size={12} /> Inserir Comprovante PIX
@@ -2432,7 +2858,8 @@ export default function ClientFinanceTab({ leads, isReadOnly }: ClientFinanceTab
                     periodFilteredPayments.map((item, idx) => {
                       const payDateStr = item.payment.paidDate || item.payment.dueDate;
                       const isRepassed = item.payment.commissionPaidToEgn === true;
-                      const hasProof = Boolean(item.payment.egnRepasseProofUrl);
+                      const resolvedProof = getPaymentProof(item.payment);
+                      const netVal = calcNetAmountAfterAsaasFee(item.payment.amount);
                       const payTypeDesc = item.payment.type === "configuration"
                         ? `Setup (Parcela ${item.payment.installmentNumber || 1})`
                         : `Mensalidade (${item.payment.monthReference || "Recorrente"})`;
@@ -2447,9 +2874,16 @@ export default function ClientFinanceTab({ leads, isReadOnly }: ClientFinanceTab
                           </div>
                           <div className="text-right flex items-center gap-2">
                             <div>
-                              <p className="font-bold text-slate-800 text-xs">R$ {formatMoney(item.payment.amount)}</p>
+                              <p className="font-bold text-slate-800 text-xs">
+                                R$ {formatMoney(item.payment.amount)}
+                                {!isRepassed && (
+                                  <span className="text-[10px] font-semibold text-slate-400"> (Líq. R$ {formatMoney(netVal)})</span>
+                                )}
+                              </p>
                               <div className="flex items-center justify-end gap-1.5 mt-0.5">
-                                <span className="text-[10px] font-bold text-amber-800">10%: R$ {formatMoney(item.commissionAmount)}</span>
+                                <span className="text-[10px] font-bold text-amber-800">
+                                  {isRepassed ? "Comissão:" : "10% Líq.:"} R$ {formatMoney(item.commissionAmount)}
+                                </span>
                                 <span className={`text-[9px] font-black px-1.5 py-0.5 rounded ${
                                   isRepassed ? "bg-emerald-100 text-emerald-800" : "bg-rose-100 text-rose-800"
                                 }`}>
@@ -2459,15 +2893,15 @@ export default function ClientFinanceTab({ leads, isReadOnly }: ClientFinanceTab
                             </div>
 
                             {isRepassed && (
-                              hasProof ? (
+                              resolvedProof ? (
                                 <button
                                   type="button"
                                   onClick={() => setProofViewerModal({
-                                    url: item.payment.egnRepasseProofUrl!,
-                                    name: item.payment.egnRepasseProofName || "comprovante",
-                                    date: item.payment.egnRepassePaidDate,
+                                    url: resolvedProof.url,
+                                    name: resolvedProof.name,
+                                    date: resolvedProof.date || item.payment.egnRepassePaidDate,
                                     clientName: item.clientName,
-                                    amount: item.commissionAmount
+                                    amount: resolvedProof.batchTotal || item.commissionAmount
                                   })}
                                   className="text-slate-500 hover:text-emerald-700 p-1.5 rounded-lg hover:bg-slate-100 transition cursor-pointer"
                                   title="Ver Comprovante PIX"
@@ -2517,21 +2951,23 @@ export default function ClientFinanceTab({ leads, isReadOnly }: ClientFinanceTab
             <span className="text-slate-500">Mensal Pend.: R$ {formatMoney(totalMonthlyPending)}</span>
           </div>
         </div>
-        <div 
-          onClick={() => { setShowMonthlyReport(true); setRepasseFilterTab("historico"); }}
+        <div
+          onClick={() => { setShowMonthlyReport(true); setRepasseFilterTab("comprovantes"); }}
           className="bg-white border border-emerald-200/80 rounded-xl p-3.5 shadow-sm hover:shadow-md cursor-pointer transition"
         >
-          <span className="text-[10px] font-bold text-emerald-800 uppercase tracking-wider block">Repassado à EGN (10%)</span>
-          <p className="text-xl font-extrabold text-emerald-700 mt-1">R$ {formatMoney(totalEgnCommissionPaid)}</p>
-          <span className="text-[10px] font-semibold text-emerald-600 block mt-2">Clique para ver histórico</span>
+          <span className="text-[10px] font-bold text-emerald-800 uppercase tracking-wider block">Repassado à EGN (Quitado)</span>
+          <p className="text-xl font-extrabold text-emerald-700 mt-1">R$ {formatMoney(officialTotalEgnPaid)}</p>
+          <span className="text-[10px] font-semibold text-emerald-600 block mt-2">
+            Clique para ver os {unifiedRepasseBatches.length} comprovantes PIX
+          </span>
         </div>
-        <div 
+        <div
           onClick={() => { setShowMonthlyReport(true); setRepasseFilterTab("pendentes"); }}
           className="bg-white border border-rose-200/80 rounded-xl p-3.5 shadow-sm hover:shadow-md cursor-pointer transition"
         >
-          <span className="text-[10px] font-bold text-rose-800 uppercase tracking-wider block">Pendente Repasse EGN</span>
+          <span className="text-[10px] font-bold text-rose-800 uppercase tracking-wider block">Pendente Repasse EGN (10% Líq.)</span>
           <p className="text-xl font-extrabold text-rose-700 mt-1">R$ {formatMoney(totalEgnCommissionPending)}</p>
-          <span className="text-[10px] font-semibold text-rose-600 block mt-2">Clique para ver repasses</span>
+          <span className="text-[10px] font-semibold text-rose-600 block mt-2">Clique para ver repasses pendentes</span>
         </div>
       </div>
 
@@ -3560,50 +3996,139 @@ export default function ClientFinanceTab({ leads, isReadOnly }: ClientFinanceTab
       {/* Batch Modal */}
       {showBatchModal && (
         <div className="fixed inset-0 bg-slate-900/60 flex items-center justify-center p-4 z-50">
-          <div className="bg-white rounded-2xl max-w-2xl w-full max-h-[90vh] overflow-y-auto p-6 space-y-4 border border-slate-200 shadow-2xl">
+          <div className="bg-white rounded-2xl max-w-2xl w-full max-h-[92vh] overflow-y-auto p-6 space-y-4 border border-slate-200 shadow-2xl">
             <div className="flex justify-between items-center border-b pb-3">
               <div>
-                <h3 className="font-extrabold text-base text-[#424733]">Fechamento & Prestação de Contas (Repasse EGN 10%)</h3>
-                <p className="text-xs text-slate-500">Quitação consolidada de comissões de intermediação comercial</p>
+                <h3 className="font-extrabold text-base text-[#424733]">Fechamento & Prestação de Contas (Repasse EGN 10% Líq.)</h3>
+                <p className="text-xs text-slate-500">
+                  Ciclo fechado até dia 24 • Desconto automático Asaas: R$ 1,99 PIX/boleto + R$ 0,99 envio = R$ 2,98/item
+                </p>
               </div>
               <button onClick={() => setShowBatchModal(false)} className="text-slate-400 hover:text-slate-600 cursor-pointer"><X size={18} /></button>
             </div>
             
             <div className="space-y-4 text-xs">
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                <div className="bg-rose-50 border border-rose-200/80 p-3.5 rounded-xl">
-                  <span className="text-[10px] uppercase font-bold text-rose-800 block">Total a Repassar à EGN (10%)</span>
-                  <span className="text-2xl font-black text-rose-800 block mt-1">R$ {formatMoney(totalEgnCommissionPending)}</span>
+              {/* Controle de Corte do Ciclo (até dia 24) */}
+              <div className="bg-slate-50 border border-slate-200 rounded-xl p-3.5 space-y-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="font-extrabold text-[11px] text-[#424733] uppercase">Escopo do Fechamento</span>
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setBatchCutoffMode("cycle");
+                        setBatchExcludedKeys({});
+                      }}
+                      className={`px-2.5 py-1 rounded-lg text-[11px] font-bold cursor-pointer transition ${
+                        batchCutoffMode === "cycle"
+                          ? "bg-[#424733] text-white"
+                          : "bg-white text-slate-600 border border-slate-200 hover:bg-slate-100"
+                      }`}
+                    >
+                      Ciclo até dia 24 (Recomendado)
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setBatchCutoffMode("all");
+                        setBatchExcludedKeys({});
+                      }}
+                      className={`px-2.5 py-1 rounded-lg text-[11px] font-bold cursor-pointer transition ${
+                        batchCutoffMode === "all"
+                          ? "bg-[#424733] text-white"
+                          : "bg-white text-slate-600 border border-slate-200 hover:bg-slate-100"
+                      }`}
+                    >
+                      Todos os Pendentes ({allPendingRepasses.length})
+                    </button>
+                  </div>
                 </div>
-                <div className="bg-slate-50 border border-slate-200/80 p-3.5 rounded-xl">
-                  <span className="text-[10px] uppercase font-bold text-slate-500 block">Total Efetivamente Recebido</span>
-                  <span className="text-2xl font-black text-[#424733] block mt-1">
-                    R$ {formatMoney(allPendingRepasses.reduce((acc, it) => acc + (it.payment.amount || 0), 0))}
-                  </span>
-                  <span className="text-[10px] text-slate-400 font-medium block mt-0.5">{allPendingRepasses.length} item(ns) selecionado(s)</span>
+
+                {batchCutoffMode === "cycle" && (
+                  <div className="flex flex-wrap items-center gap-3 pt-1">
+                    <div className="flex items-center gap-2">
+                      <label className="text-[11px] font-bold text-slate-600">Recebidos até a data de corte:</label>
+                      <input
+                        type="date"
+                        value={batchCycleEnd}
+                        onChange={(e) => {
+                          setBatchCycleEnd(e.target.value);
+                          setBatchExcludedKeys({});
+                        }}
+                        className="text-xs font-bold text-slate-700 bg-white border border-slate-300 rounded-lg px-2.5 py-1.5"
+                      />
+                    </div>
+                    <span className="text-[10px] text-slate-500">
+                      (Pagamentos recebidos após {formatDateBr(batchCycleEnd)} ficam preservados para o próximo ciclo.)
+                    </span>
+                  </div>
+                )}
+              </div>
+
+              {/* Resumo Matemático Transparente */}
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
+                <div className="bg-slate-50 border border-slate-200/80 p-3 rounded-xl">
+                  <span className="text-[9px] uppercase font-bold text-slate-500 block">Bruto Recebido</span>
+                  <span className="text-base font-black text-[#424733] block mt-0.5">R$ {formatMoney(batchSelectedGross)}</span>
+                  <span className="text-[10px] text-slate-400 font-medium block">{batchSelectedItems.length} item(ns)</span>
+                </div>
+                <div className="bg-slate-50 border border-slate-200/80 p-3 rounded-xl">
+                  <span className="text-[9px] uppercase font-bold text-slate-500 block">Tarifas Asaas</span>
+                  <span className="text-base font-black text-rose-700 block mt-0.5">- R$ {formatMoney(batchSelectedFees)}</span>
+                  <span className="text-[10px] text-slate-400 font-medium block">{batchSelectedItems.length}× R$ 2,98</span>
+                </div>
+                <div className="bg-slate-50 border border-slate-200/80 p-3 rounded-xl">
+                  <span className="text-[9px] uppercase font-bold text-slate-500 block">Base Líquida</span>
+                  <span className="text-base font-black text-[#424733] block mt-0.5">R$ {formatMoney(batchSelectedNet)}</span>
+                  <span className="text-[10px] text-slate-400 font-medium block">Após taxas bancárias</span>
+                </div>
+                <div className="bg-rose-50 border border-rose-200/80 p-3 rounded-xl">
+                  <span className="text-[9px] uppercase font-bold text-rose-800 block">Repasse EGN (10%)</span>
+                  <span className="text-lg font-black text-rose-800 block mt-0.5">R$ {formatMoney(batchSelectedCommission)}</span>
+                  <span className="text-[10px] text-rose-700 font-semibold block">Valor exato do PIX</span>
                 </div>
               </div>
 
-              {/* Tabela de itens detalhados para conferência rigorosa */}
+              {/* Tabela de itens detalhados para conferência rigorosa com checkboxes */}
               <div className="border border-slate-200 rounded-xl overflow-hidden">
                 <div className="bg-slate-100 p-2.5 px-3 font-bold text-[11px] text-slate-700 uppercase tracking-wider flex justify-between">
-                  <span>Conferência dos Clientes / Itens</span>
-                  <span>Comissão (10%)</span>
+                  <span>Conferência dos Clientes / Itens ({batchSelectedItems.length}/{batchEligibleItems.length})</span>
+                  <span>Comissão (10% Líq.)</span>
                 </div>
                 <div className="max-h-48 overflow-y-auto divide-y divide-slate-100 bg-white">
-                  {allPendingRepasses.map((it, idx) => (
-                    <div key={idx} className="p-2.5 px-3 flex items-center justify-between text-xs">
-                      <div>
-                        <p className="font-bold text-[#424733]">{it.clientName} <span className="text-slate-400 font-normal">({it.company})</span></p>
-                        <p className="text-[10px] text-slate-500">
-                          {it.payment.type === "configuration" ? `Taxa Setup Parcela ${it.payment.installmentNumber || 1}` : `Mensalidade ${it.payment.monthReference || ""}`} • Recebido: R$ {formatMoney(it.payment.amount)}
-                        </p>
-                      </div>
-                      <div className="text-right">
-                        <span className="font-black text-rose-700">R$ {formatMoney(it.commissionAmount)}</span>
-                      </div>
-                    </div>
-                  ))}
+                  {batchEligibleItems.length === 0 ? (
+                    <p className="p-5 text-center text-slate-400 italic">
+                      Nenhum pagamento pendente encontrado até {formatDateBr(batchCycleEnd)}.
+                    </p>
+                  ) : (
+                    batchEligibleItems.map((it) => {
+                      const key = getRepasseItemKey(it);
+                      const checked = !batchExcludedKeys[key];
+                      const payDateStr = it.payment.paidDate || it.payment.dueDate;
+                      const netVal = calcNetAmountAfterAsaasFee(it.payment.amount);
+                      return (
+                        <label key={key} className={`p-2.5 px-3 flex items-center justify-between gap-2 text-xs cursor-pointer ${checked ? "bg-white hover:bg-slate-50" : "bg-slate-50/70 opacity-60"}`}>
+                          <div className="flex items-center gap-2.5">
+                            <input
+                              type="checkbox"
+                              checked={checked}
+                              onChange={() => setBatchExcludedKeys(prev => ({ ...prev, [key]: checked }))}
+                              className="rounded border-slate-300 text-[#424733] focus:ring-[#859159]"
+                            />
+                            <div>
+                              <p className="font-bold text-[#424733]">{it.clientName} <span className="text-slate-400 font-normal">({it.company})</span></p>
+                              <p className="text-[10px] text-slate-500">
+                                {it.payment.type === "configuration" ? `Taxa Setup Parcela ${it.payment.installmentNumber || 1}` : `Mensalidade ${it.payment.monthReference || ""}`} • Pago em {formatDateBr(payDateStr)} • Bruto: R$ {formatMoney(it.payment.amount)} • Líq: R$ {formatMoney(netVal)}
+                              </p>
+                            </div>
+                          </div>
+                          <div className="text-right shrink-0">
+                            <span className="font-black text-rose-700">R$ {formatMoney(it.commissionAmount)}</span>
+                          </div>
+                        </label>
+                      );
+                    })
+                  )}
                 </div>
               </div>
 
@@ -3623,7 +4148,7 @@ export default function ClientFinanceTab({ leads, isReadOnly }: ClientFinanceTab
                     type="text"
                     value={repasseNotes}
                     onChange={(e) => setRepasseNotes(e.target.value)}
-                    placeholder="Ex: Transferência PIX banco Inter, chave CNPJ EGN..."
+                    placeholder="Ex: Transferência PIX Asaas, ciclo até 24/11..."
                     className="w-full text-xs p-2.5 border border-slate-200 rounded-xl focus:outline-none focus:ring-1 focus:ring-[#859159]"
                   />
                 </div>
@@ -3648,8 +4173,13 @@ export default function ClientFinanceTab({ leads, isReadOnly }: ClientFinanceTab
 
               <div className="flex justify-end gap-3 pt-3 border-t">
                 <button type="button" onClick={() => setShowBatchModal(false)} className="px-4 py-2 font-bold text-slate-500 cursor-pointer">Cancelar</button>
-                <button type="button" onClick={handleSaveBatchMonthlyRepasse} disabled={savingRepasse} className="bg-emerald-700 hover:bg-emerald-800 text-white font-extrabold py-2.5 px-6 rounded-xl transition shadow-sm cursor-pointer disabled:opacity-50">
-                  {savingRepasse ? "Salvando e Quitando..." : "Confirmar Quitação e Zerar Saldo"}
+                <button
+                  type="button"
+                  onClick={() => handleSaveBatchMonthlyRepasse(batchSelectedItems)}
+                  disabled={savingRepasse || batchSelectedItems.length === 0}
+                  className="bg-emerald-700 hover:bg-emerald-800 text-white font-extrabold py-2.5 px-6 rounded-xl transition shadow-sm cursor-pointer disabled:opacity-50"
+                >
+                  {savingRepasse ? "Salvando e Quitando..." : `Confirmar Quitação (R$ ${formatMoney(batchSelectedCommission)})`}
                 </button>
               </div>
             </div>
